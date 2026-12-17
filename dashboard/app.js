@@ -27,6 +27,7 @@ class DashboardApp {
 		this.graphEdges = null;
 		this.currentNodeData = {};
 		this.selectedNodeId = null;
+		this.micMuted = false;
 		this.pipelineStages = {};
 		this.searchDebounce = null;
 
@@ -55,6 +56,7 @@ class DashboardApp {
 			label.textContent = cloudActive ? "CLOUD" : "LOCAL";
 			label.classList.toggle("is-cloud", cloudActive);
 			label.classList.toggle("is-local", !cloudActive);
+			if (typeof health.mic_muted === "boolean") this.updateMuteButton(health.mic_muted);
 		} catch (e) {
 			console.error("Failed to fetch health:", e);
 		}
@@ -131,6 +133,8 @@ class DashboardApp {
 			this.updatePipelineFromState(msg);
 		} else if (msg.type === "knowledge_update") {
 			this.fetchGraphData();
+		} else if (msg.type === "privacy") {
+			this.updateMuteButton(Boolean(msg.muted));
 		} else if (msg.type === "provider") {
 			const label = document.getElementById("providerLabel");
 			const cloudActive = msg.provider === "gemini-live" && msg.status === "active";
@@ -478,8 +482,34 @@ class DashboardApp {
 
 	// ── Pipeline Visualization ──
 
+	updateMuteButton (muted) {
+		this.micMuted = Boolean(muted);
+		const btn = document.getElementById("btnToggleMute");
+		if (btn) {
+			btn.textContent = this.micMuted ? "🔇 Unmute Mic" : "🎙 Mute Mic";
+		}
+	}
+
 	initPipelineViz () {
 		this.renderPipelineGraph();
+		const muteBtn = document.getElementById("btnToggleMute");
+		if (muteBtn) {
+			muteBtn.addEventListener("click", async () => {
+				try {
+					const res = await fetch(`${API_BASE}/api/privacy/mute`, {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ muted: !this.micMuted })
+					});
+					if (res.ok) {
+						const data = await res.json();
+						this.updateMuteButton(Boolean(data.muted));
+					}
+				} catch (e) {
+					console.error("Failed to toggle mic mute:", e);
+				}
+			});
+		}
 		const triggerBtn = document.getElementById("btnTriggerPipeline");
 		if (triggerBtn) {
 			triggerBtn.addEventListener("click", async () => {

@@ -51,6 +51,12 @@ from knowledge_graph import KnowledgeGraph
 from pipeline_tracker import PipelineTracker
 from conversation_providers import LocalConversationProvider
 from gemini_live import GeminiLiveError, GeminiLiveProvider, GeminiSettings, PyAudioDuplex
+from jarvis_tools import (
+    JarvisToolDispatcher,
+    TimerManager,
+    collect_system_status,
+    generate_earcon_pcm,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("JarvisBridgeAPI")
@@ -144,6 +150,10 @@ barge_in_event = threading.Event()
 
 # Threading event to stop background hardware threads cleanly on shutdown
 shutdown_event = threading.Event()
+
+# Privacy mute state & process start time for diagnostics
+mic_muted = False
+PROCESS_STARTED_AT = time.monotonic()
 
 # TTL cache for mirror bootstrap feeds (RSS, ICS, Open-Meteo weather)
 _bootstrap_cache: dict[str, tuple[float, Any]] = {}
@@ -457,6 +467,7 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down... cleaning up resources.")
     shutdown_event.set()
     mic_free_event.set()
+    await timer_manager.cancel_all()
     active_provider = getattr(app.state, "active_conversation_provider", None)
     if active_provider is not None:
         await active_provider.stop()
@@ -537,6 +548,46 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+
+
+async def play_earcon(kind: str) -> None:
+    """Play a brief harmonic Jarvis earcon through the local speaker when enabled."""
+    if os.environ.get("SKIP_MODEL_LOADING") == "1" or not env_bool("JARVIS_ENABLE_EARCONS", True):
+        return
+    if pyaudio is None:
+        return
+    pcm = generate_earcon_pcm(kind)
+    if not pcm:
+        return
+    try:
+        await local_audio_output.write(pcm)
+    except Exception as exc:
+        logger.debug("Earcon '%s' playback skipped: %s", kind, exc)
+
+
+timer_manager = TimerManager(broadcast=manager.broadcast, play_earcon=play_earcon)
+
+
+async def set_mic_muted(muted: bool, app_ref: Optional[FastAPI] = None) -> bool:
+    """Toggle privacy mute mode: pauses OpenWakeWord and interrupts active voice capture."""
+    global mic_muted
+    mic_muted = bool(muted)
+    if mic_muted:
+        mic_free_event.clear()
+        barge_in_event.set()
+        target_app = app_ref or app
+        active_provider = getattr(target_app.state, "active_conversation_provider", None)
+        if active_provider is not None:
+            await active_provider.stop()
+    else:
+        if not pipeline_lock.locked():
+            mic_free_event.set()
+    await manager.broadcast({"type": "privacy", "muted": mic_muted, "timestamp": time.time()})
+    return mic_muted
+
+
+class MuteRequest(BaseModel):
+    muted: bool
 
 
 class KnowledgeNoteRequest(BaseModel):
@@ -1100,14 +1151,18 @@ async def queue_consumer(app: FastAPI):
 
             if pipeline_lock.locked():
                 logger.warning("Pipeline already running, ignoring queue trigger.")
+            elif mic_muted:
+                logger.info("Ignoring pipeline trigger while mic is muted.")
             else:
                 barge_in_event.clear()
                 if isinstance(trigger, dict) and trigger.get("detected_at") is not None:
                     tracker.mark_event("wake", float(trigger["detected_at"]))
+                await play_earcon("wake")
                 try:
                     await run_pipeline_cycle(app)
                 finally:
-                    mic_free_event.set()
+                    if not mic_muted:
+                        mic_free_event.set()
             trigger_queue.task_done()
         except Exception as e:
             logger.error(f"Error in queue_consumer: {e}")
@@ -1202,11 +1257,38 @@ async def run_gemini_conversation(
         )
         return [dict(item) for item in results[:limit]]
 
+    async def save_memory(title: str, content: str, tags: list[str]) -> int:
+        if not getattr(app.state, "kg", None):
+            return 0
+        return await asyncio.to_thread(app.state.kg.add_note, title, content, tags)
+
+    def current_system_status() -> dict[str, Any]:
+        return collect_system_status(
+            started_at=PROCESS_STARTED_AT,
+            active_connections=len(manager.active_connections),
+            mirror_connected=manager.has_role("mirror"),
+            phone_connected=manager.has_role("phone"),
+            provider="gemini-live",
+            mic_muted=mic_muted,
+            active_timers=timer_manager.active_count,
+        )
+
+    dispatcher = JarvisToolDispatcher(
+        search_memory=search_memory,
+        save_memory=save_memory,
+        get_briefing=get_mirror_bootstrap,
+        timer_manager=timer_manager,
+        get_system_status=current_system_status,
+        broadcast=manager.broadcast,
+        play_earcon=play_earcon,
+    )
+
     local_fallback_enabled = getattr(app.state, "local_fallback_enabled", is_local_fallback_enabled())
     provider = GeminiLiveProvider(
         settings,
         emit=emit_provider_event,
         knowledge_search=search_memory,
+        tool_executor=dispatcher.execute,
         history=conversation_history,
         audio=PyAudioDuplex(
             pyaudio,
@@ -1246,7 +1328,8 @@ async def run_gemini_conversation(
         finally:
             session_active = False
             app.state.active_conversation_provider = None
-            mic_free_event.set()
+            if not mic_muted:
+                mic_free_event.set()
             await notify_state("sleeping")
             await notify_status("Idle")
             gc.collect()
@@ -1453,7 +1536,8 @@ async def run_local_pipeline_cycle(
                     "pipeline_cycle_complete cycle_id=%s outcome=%s duration_ms=%s",
                     latest[0]["cycle_id"], latest[0].get("outcome"), latest[0].get("total_duration_ms")
                 )
-            mic_free_event.set()
+            if not mic_muted:
+                mic_free_event.set()
 
 
 # Default function handle reference for detecting test overrides
@@ -1477,10 +1561,39 @@ async def get_health():
         "gemini_configured": settings.available,
         "local_fallback_enabled": local_fallback_enabled,
         "wake_word_enabled": getattr(app.state, "wake_word_enabled", False),
+        "mic_muted": mic_muted,
+        "active_timers": timer_manager.list_timers(),
         "ollama_available": getattr(app.state, "llm_client", None) is not None,
         "mirror_connected": manager.has_role("mirror"),
         "phone_connected": manager.has_role("phone"),
     }
+
+
+@app.get("/api/system/status")
+async def get_system_status_endpoint():
+    settings = getattr(app.state, "gemini_settings", GeminiSettings.from_env())
+    active_provider = getattr(app.state, "active_conversation_provider", None)
+    configured_provider = "gemini-live" if settings.available else "local"
+    return collect_system_status(
+        started_at=PROCESS_STARTED_AT,
+        active_connections=len(manager.active_connections),
+        mirror_connected=manager.has_role("mirror"),
+        phone_connected=manager.has_role("phone"),
+        provider=getattr(active_provider, "name", configured_provider),
+        mic_muted=mic_muted,
+        active_timers=timer_manager.active_count,
+    )
+
+
+@app.get("/api/timers")
+async def get_active_timers():
+    return {"timers": timer_manager.list_timers()}
+
+
+@app.post("/api/privacy/mute")
+async def set_privacy_mute(payload: MuteRequest):
+    muted = await set_mic_muted(payload.muted, app)
+    return {"status": "ok", "muted": muted}
 
 
 @app.websocket("/ws")
@@ -1534,6 +1647,10 @@ async def websocket_endpoint(websocket: WebSocket):
                             await websocket.send_json({"type": "error", "code": "unsupported_client_event"})
                     elif action == "ping":
                         await websocket.send_json({"type": "pong", "timestamp": time.time()})
+                    elif action == "set_mute":
+                        await set_mic_muted(bool(msg.get("muted", False)), app)
+                    elif action == "toggle_mute":
+                        await set_mic_muted(not mic_muted, app)
                     elif action is not None:
                         await websocket.send_json({"type": "error", "code": "unsupported_action"})
             except json.JSONDecodeError:

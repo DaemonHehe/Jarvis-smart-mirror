@@ -100,9 +100,12 @@
     <div class="dash-panel" id="panelPipeline" role="region" aria-labelledby="tabPipeline">
       <!-- Pipeline Graph -->
       <div class="dash-card dash-pipeline-card">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
           <h3 class="dash-card-title">Live Pipeline State</h3>
-          <button class="dash-btn dash-btn-primary" id="btnTriggerPipeline" style="width: auto; padding: 6px 14px;">▶ Trigger Cycle</button>
+          <div style="display: flex; gap: 8px;">
+            <button class="dash-btn dash-btn-secondary" id="btnToggleMute" style="width: auto; padding: 6px 14px;">🎙 Mute Mic</button>
+            <button class="dash-btn dash-btn-primary" id="btnTriggerPipeline" style="width: auto; padding: 6px 14px;">▶ Trigger Cycle</button>
+          </div>
         </div>
         <div class="dash-pipeline-graph" id="pipelineGraph"></div>
       </div>

@@ -7,6 +7,7 @@
   const connectionDot = document.getElementById("connectionDot");
   const announcement = document.getElementById("announcement");
   const fullscreenButton = document.getElementById("fullscreenButton");
+  const muteButton = document.getElementById("muteButton");
 
   const stateFromStatus = {
     connected: "sleeping",
@@ -189,7 +190,20 @@
       return;
     }
 
+    if (message.type === "privacy") {
+      setMuted(Boolean(message.muted));
+      return;
+    }
+
     if (message.type === "tts_cancel") setState("listening", "listening");
+  }
+
+  function setMuted (muted) {
+    face.dataset.muted = muted ? "true" : "false";
+    if (muteButton) {
+      muteButton.classList.toggle("is-muted", muted);
+      muteButton.textContent = muted ? "MUTED" : "MIC";
+    }
   }
 
   function stopHeartbeat () {
@@ -270,6 +284,7 @@
       if (health && health.conversation_provider) {
         providerLabel.textContent = health.conversation_provider === "gemini-live" ? "CLOUD" : "LOCAL";
       }
+      if (health && typeof health.mic_muted === "boolean") setMuted(health.mic_muted);
     } catch {
       // Ignore transient health poll errors.
     }
@@ -322,6 +337,13 @@
   }
 
   fullscreenButton.addEventListener("click", toggleFullscreen);
+  if (muteButton) {
+    muteButton.addEventListener("click", () => {
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ action: "toggle_mute" }));
+      }
+    });
+  }
   face.addEventListener("pointermove", trackPointer);
   face.addEventListener("pointerup", releasePointer);
   face.addEventListener("pointercancel", releasePointer);

@@ -18,8 +18,10 @@ except ImportError:
 
 try:
     from conversation_providers import ConversationResult, EmitEvent, KnowledgeSearch
+    from jarvis_tools import build_jarvis_persona_instruction, get_gemini_tool_declarations
 except ImportError:
     from backend.conversation_providers import ConversationResult, EmitEvent, KnowledgeSearch
+    from backend.jarvis_tools import build_jarvis_persona_instruction, get_gemini_tool_declarations
 
 
 logger = logging.getLogger("JarvisGeminiLive")
@@ -292,21 +294,8 @@ class PyAudioDuplex:
 
 
 def build_system_instruction(history: Iterable[dict[str, str]]) -> str:
-    """Build bounded multilingual behavior and recent context instructions."""
-    recent = list(history)[-10:]
-    history_text = "\n".join(
-        f"{item.get('role', 'user')}: {str(item.get('content', ''))[:500]}"
-        for item in recent
-    )
-    instruction = (
-        "You are Jarvis, a concise smart-mirror voice assistant. Detect the user's spoken "
-        "language and answer naturally in the same language, including code-switching. "
-        "Never claim a tool succeeded unless its response confirms success. Use search_memory "
-        "only when prior personal context would materially improve the answer."
-    )
-    if history_text:
-        instruction += f"\n\nRecent conversation context:\n{history_text}"
-    return instruction
+    """Build bounded Jarvis persona, multilingual behavior, and recent context instructions."""
+    return build_jarvis_persona_instruction(history)
 
 
 class GeminiLiveProvider:
@@ -325,10 +314,12 @@ class GeminiLiveProvider:
         client_factory: Callable[[str], Any] | None = None,
         sign_off: Callable[[str], bool] | None = None,
         buffer_pcm: bool = True,
+        tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     ):
         self.settings = settings
         self.emit = emit
         self.knowledge_search = knowledge_search
+        self.tool_executor = tool_executor
         self.history = list(history)
         self.audio = audio
         self.client_factory = client_factory or self._default_client_factory
@@ -370,20 +361,15 @@ class GeminiLiveProvider:
                     )
                 )
             )
+        declarations = (
+            get_gemini_tool_declarations()
+            if self.tool_executor is not None
+            else [get_gemini_tool_declarations()[0]]
+        )
         tool = types.Tool(
             function_declarations=[
-                types.FunctionDeclaration(
-                    name="search_memory",
-                    description="Search the user's private Jarvis knowledge memory.",
-                    parameters_json_schema={
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "maxLength": 500},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 5},
-                        },
-                        "required": ["query"],
-                    },
-                )
+                types.FunctionDeclaration(**declaration)
+                for declaration in declarations
             ]
         )
         return types.LiveConnectConfig(
@@ -676,16 +662,29 @@ class GeminiLiveProvider:
 
         responses = []
         for call in calls:
-            if getattr(call, "name", None) != "search_memory":
+            name = getattr(call, "name", None)
+            if not name:
                 continue
             args = getattr(call, "args", {}) or {}
-            query = str(args.get("query", ""))[:500]
-            limit = max(1, min(5, int(args.get("limit", 3))))
-            results = await self.knowledge_search(query, limit)
-            responses.append(types.FunctionResponse(
-                id=getattr(call, "id", None),
-                name="search_memory",
-                response={"results": results[:limit]},
-            ))
+            if self.tool_executor is not None:
+                try:
+                    result = await self.tool_executor(str(name), args)
+                except Exception:
+                    logger.exception("Jarvis tool %s failed", name)
+                    result = {"ok": False, "error": "tool_execution_failed"}
+                responses.append(types.FunctionResponse(
+                    id=getattr(call, "id", None),
+                    name=str(name),
+                    response=result if isinstance(result, dict) else {"result": result},
+                ))
+            elif name == "search_memory":
+                query = str(args.get("query", ""))[:500]
+                limit = max(1, min(5, int(args.get("limit", 3))))
+                results = await self.knowledge_search(query, limit)
+                responses.append(types.FunctionResponse(
+                    id=getattr(call, "id", None),
+                    name="search_memory",
+                    response={"results": results[:limit]},
+                ))
         if responses:
             await session.send_tool_response(function_responses=responses)

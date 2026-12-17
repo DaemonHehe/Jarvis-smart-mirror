@@ -377,3 +377,7 @@ body[data-lite="true"][data-state="sleeping"] .orb span,
 body[data-scene="night"] .orb span {
   animation: none;
 }
+
+body[data-muted="true"] #presence {
+  color: var(--danger);
+}

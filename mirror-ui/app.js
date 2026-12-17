@@ -19,6 +19,8 @@
     provider: "local",
     scene: "ambient",
     jarvisState: "sleeping",
+    muted: false,
+    presenceLabel: "PRIVATE MODE",
     media: null,
     cards: [],
     timers: [],
@@ -350,7 +352,9 @@
     if (event.type === "provider") setProviderLabel(event.provider);
     if (event.type === "transcript") {
       setTranscript(event.role, event.text);
-      if (event.role === "user" && event.is_final !== false) parseTimer(event.text);
+      if (event.role === "user" && event.is_final !== false && state.provider !== "gemini-live") {
+        parseTimer(event.text);
+      }
     }
     if (event.type === "token") setTranscript("assistant", els.assistantText.textContent + String(event.token || ""));
     if (event.type === "response") {
@@ -364,6 +368,7 @@
     if (event.type === "timer") consumeTimerEvent(event);
     if (event.type === "media") applyMedia(event);
     if (event.type === "presence") applyPresence(event);
+    if (event.type === "privacy") applyPrivacy(Boolean(event.muted));
     if (event.type === "face_cue") document.body.dataset.expression = event.expression || "neutral";
   }
 
@@ -479,20 +484,24 @@
   }
 
   function consumeTimerEvent(event) {
-    if (event.action === "cancel") {
+    if (event.action === "cancel" || event.action === "complete") {
       state.timers = state.timers.filter((timer) => timer.id !== String(event.id));
       saveTimers();
       return renderTimers();
     }
     const duration = Number(event.durationMs || event.duration_ms || Number(event.seconds) * 1000);
     const endsAt = Number(event.endsAt || event.ends_at) || Date.now() + duration;
+    const id = String(event.id || Date.now());
     if (endsAt > Date.now()) {
-      state.timers.push({
-        id: String(event.id || Date.now()),
-        label: String(event.label || "Timer"),
-        endsAt,
-        repeatMs: Number(event.repeatMs || 0)
-      });
+      state.timers = [
+        ...state.timers.filter((timer) => timer.id !== id),
+        {
+          id,
+          label: String(event.label || "Timer"),
+          endsAt,
+          repeatMs: Number(event.repeatMs || 0)
+        }
+      ];
       saveTimers();
       renderTimers();
     }
@@ -604,9 +613,16 @@
   }
 
   function applyPresence(event) {
-    els.presence.textContent = event.present
+    state.presenceLabel = event.present
       ? `${String(event.profile || event.user || "OWNER").toUpperCase()} PRESENT`
       : "PRIVATE MODE";
+    if (!state.muted) els.presence.textContent = state.presenceLabel;
+  }
+
+  function applyPrivacy(muted) {
+    state.muted = Boolean(muted);
+    document.body.dataset.muted = state.muted ? "true" : "false";
+    els.presence.textContent = state.muted ? "MIC MUTED" : state.presenceLabel;
   }
 
   function recordMetrics(metrics) {
@@ -657,6 +673,12 @@
       const started = performance.now();
       const health = await fetchJson("/health", { cache: "no-store" }, 5000);
       if (health.conversation_provider) setProviderLabel(health.conversation_provider);
+      if (typeof health.mic_muted === "boolean") applyPrivacy(health.mic_muted);
+      if (Array.isArray(health.active_timers)) {
+        for (const timer of health.active_timers) {
+          consumeTimerEvent({ id: timer.id, label: timer.label, endsAt: timer.endsAt });
+        }
+      }
       applyHealth({
         backend: health.status === "ok",
         pi: true,
