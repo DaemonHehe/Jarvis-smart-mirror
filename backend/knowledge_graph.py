@@ -81,15 +81,25 @@ class KnowledgeGraph:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA cache_size=-1024")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA wal_autocheckpoint=100")
+        self._conn.execute("PRAGMA journal_size_limit=1048576")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(self.SCHEMA_SQL)
         self._conn.commit()
 
     @synchronized
     def close(self):
-        """Close the database connection."""
+        """Checkpoint WAL and close the database connection cleanly."""
         if self._conn:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
             self._conn.close()
+            self._conn = None
 
     @synchronized
     def add_conversation(

@@ -15,13 +15,13 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from datetime import datetime, timezone
+import gc
 import io
 import json
 import logging
 import os
 from pathlib import Path
 import re
-import sys
 import time
 import threading
 from typing import Any, Dict, List, Optional
@@ -147,6 +147,20 @@ shutdown_event = threading.Event()
 
 # TTL cache for mirror bootstrap feeds (RSS, ICS, Open-Meteo weather)
 _bootstrap_cache: dict[str, tuple[float, Any]] = {}
+
+# Mtime-keyed in-memory HTML cache to avoid repeated SD-card reads on Raspberry Pi
+_html_cache: dict[Path, tuple[float, str]] = {}
+
+
+def _read_cached_html(path: Path) -> str:
+    """Read an HTML file once and reuse it in memory until its mtime changes."""
+    mtime = path.stat().st_mtime
+    cached = _html_cache.get(path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    content = path.read_text(encoding="utf-8")
+    _html_cache[path] = (mtime, content)
+    return content
 
 # Knowledge Graph & Pipeline Tracker
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -665,6 +679,24 @@ def emit_amplitude_threadsafe(loop: asyncio.AbstractEventLoop, val: float, sourc
 
 # --- ML Pipeline Implementation ---
 
+def should_run_wake_inference(
+    amplitude: float,
+    now_mono: float,
+    last_voice_mono: float,
+    *,
+    silence_gate: float = 0.02,
+    hangover_seconds: float = 1.6,
+) -> tuple[bool, float]:
+    """Skip neural wake-word inference during extended room silence to save Pi CPU."""
+    if silence_gate <= 0.0:
+        return True, now_mono
+    if amplitude >= silence_gate:
+        return True, now_mono
+    if now_mono - last_voice_mono <= hangover_seconds:
+        return True, last_voice_mono
+    return False, last_voice_mono
+
+
 def wake_word_listener(
     loop: asyncio.AbstractEventLoop,
     trigger_queue: asyncio.Queue,
@@ -684,10 +716,16 @@ def wake_word_listener(
             logger.warning("PyAudio unavailable; wake word listener disabled.")
             return
         from openwakeword.model import Model
-        oww = Model(wakeword_model_paths=[model_path])
+        try:
+            oww = Model(wakeword_model_paths=[model_path], inference_framework="onnx")
+        except TypeError:
+            oww = Model(wakeword_model_paths=[model_path])
         pa = pyaudio.PyAudio()
         input_device = env_optional_int("JARVIS_AUDIO_INPUT_DEVICE")
         wake_threshold = env_float("JARVIS_WAKE_WORD_THRESHOLD", 0.5, 0.1, 0.99)
+        silence_gate = env_float("JARVIS_WAKE_SILENCE_GATE", 0.02, 0.0, 0.5)
+        hangover_seconds = env_float("JARVIS_WAKE_HANGOVER_SECONDS", 1.6, 0.2, 5.0)
+        last_voice_mono = time.monotonic()
 
         while not active_stop.is_set():
             if not mic_free_event.wait(timeout=0.25):
@@ -708,17 +746,26 @@ def wake_word_listener(
                 stream = pa.open(**open_kwargs)
                 while mic_free_event.is_set() and not active_stop.is_set():
                     pcm_bytes = stream.read(1280, exception_on_overflow=False)
-                    pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
-                    scores = oww.predict(pcm)
                     amp = calculate_rms_amplitude(pcm_bytes)
 
                     triggered = False
                     if session_active and amp > 0.15:
                         logger.info("Followup speech energy detected!")
                         triggered = True
-                    elif scores and max(scores.values()) > wake_threshold:
-                        logger.info("Wake word detected!")
-                        triggered = True
+                    else:
+                        run_model, last_voice_mono = should_run_wake_inference(
+                            amp,
+                            time.monotonic(),
+                            last_voice_mono,
+                            silence_gate=silence_gate,
+                            hangover_seconds=hangover_seconds,
+                        )
+                        if run_model:
+                            pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
+                            scores = oww.predict(pcm)
+                            if scores and max(scores.values()) > wake_threshold:
+                                logger.info("Wake word detected!")
+                                triggered = True
 
                     if triggered:
                         # Claim the microphone immediately so we cannot race back in before pipeline_lock.
@@ -1155,6 +1202,7 @@ async def run_gemini_conversation(
         )
         return [dict(item) for item in results[:limit]]
 
+    local_fallback_enabled = getattr(app.state, "local_fallback_enabled", is_local_fallback_enabled())
     provider = GeminiLiveProvider(
         settings,
         emit=emit_provider_event,
@@ -1166,6 +1214,7 @@ async def run_gemini_conversation(
             output_device_index=env_optional_int("JARVIS_AUDIO_OUTPUT_DEVICE"),
         ),
         sign_off=is_sign_off_phrase,
+        buffer_pcm=local_fallback_enabled,
     )
     app.state.active_conversation_provider = provider
 
@@ -1200,6 +1249,7 @@ async def run_gemini_conversation(
             mic_free_event.set()
             await notify_state("sleeping")
             await notify_status("Idle")
+            gc.collect()
 
 
 async def run_local_pipeline_cycle(
@@ -1784,7 +1834,8 @@ if MIRROR_UI_DIR.exists():
     @app.get("/", response_class=HTMLResponse)
     @app.get("/mirror", response_class=HTMLResponse)
     async def serve_mirror():
-        return HTMLResponse(content=(MIRROR_UI_DIR / "index.html").read_text(encoding="utf-8"))
+        content = await asyncio.to_thread(_read_cached_html, MIRROR_UI_DIR / "index.html")
+        return HTMLResponse(content=content, headers={"Cache-Control": "no-cache"})
     app.mount("/mirror/static", StaticFiles(directory=str(MIRROR_UI_DIR)), name="mirror_static")
 
 
@@ -1792,16 +1843,16 @@ DASHBOARD_DIR = Path(__file__).parent.parent / "dashboard"
 if DASHBOARD_DIR.exists():
     @app.get("/dashboard", response_class=HTMLResponse)
     async def serve_dashboard():
-        index_path = DASHBOARD_DIR / "index.html"
-        return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+        content = await asyncio.to_thread(_read_cached_html, DASHBOARD_DIR / "index.html")
+        return HTMLResponse(content=content, headers={"Cache-Control": "no-cache"})
     app.mount("/dashboard/static", StaticFiles(directory=str(DASHBOARD_DIR)), name="dashboard_static")
 
 PHONE_FACE_DIR = Path(__file__).parent.parent / "phone-face"
 if PHONE_FACE_DIR.exists():
     @app.get("/face", response_class=HTMLResponse)
     async def serve_phone_face():
-        index_path = PHONE_FACE_DIR / "index.html"
-        return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+        content = await asyncio.to_thread(_read_cached_html, PHONE_FACE_DIR / "index.html")
+        return HTMLResponse(content=content, headers={"Cache-Control": "no-cache"})
     app.mount("/face/static", StaticFiles(directory=str(PHONE_FACE_DIR)), name="phone_face_static")
 
 if __name__ == "__main__":
@@ -1810,4 +1861,6 @@ if __name__ == "__main__":
         host=os.environ.get("JARVIS_HOST", "127.0.0.1"),
         port=int(os.environ.get("JARVIS_PORT", "8000")),
         reload=False,
+        access_log=env_bool("JARVIS_ACCESS_LOG", False),
+        limit_concurrency=env_int("JARVIS_MAX_CONCURRENCY", 32, 4, 256),
     )

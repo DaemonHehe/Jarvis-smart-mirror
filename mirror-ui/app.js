@@ -3,7 +3,8 @@
 
   const $ = (id) => document.getElementById(id);
   const BOOTSTRAP_REFRESH_MS = 10 * 60 * 1000;
-  const HEALTH_POLL_MS = 15 * 1000;
+  const HEALTH_POLL_ONLINE_MS = 60 * 1000;
+  const HEALTH_POLL_OFFLINE_MS = 15 * 1000;
   const HEARTBEAT_MS = 25 * 1000;
   const STALE_SOCKET_MS = 65 * 1000;
 
@@ -12,6 +13,7 @@
     socket: null,
     reconnectTimer: null,
     heartbeatTimer: null,
+    healthTimer: null,
     lastSocketActivity: 0,
     reconnect: 1000,
     provider: "local",
@@ -24,7 +26,14 @@
     health: {},
     lastHealth: 0,
     frontendFaults: new Set(),
-    shuttingDown: false
+    shuttingDown: false,
+    lastClockKey: "",
+    lastDateKey: "",
+    lastTopologyKey: "",
+    lastTimersKey: "",
+    pendingAmp: 0,
+    ampRafId: 0,
+    bootstrapPending: false
   };
 
   const els = Object.fromEntries(
@@ -109,24 +118,46 @@
     els.provider.textContent = state.provider === "gemini-live" ? "GEMINI LIVE" : "LOCAL INTELLIGENCE";
   }
 
+  function scheduleAmplitude(value) {
+    state.pendingAmp = Math.max(0, Math.min(1, Number(value) || 0));
+    if (state.ampRafId) return;
+    state.ampRafId = requestAnimationFrame(() => {
+      state.ampRafId = 0;
+      document.documentElement.style.setProperty("--amp", state.pendingAmp.toFixed(3));
+    });
+  }
+
   function tickClock() {
     const now = new Date();
-    els.clock.textContent = now.toLocaleTimeString(state.config.locale || undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false
-    });
-    els.clock.dateTime = now.toISOString();
-    els.date.textContent = now
-      .toLocaleDateString(state.config.locale || undefined, {
-        weekday: "long",
-        day: "numeric",
-        month: "long"
-      })
-      .toUpperCase();
-    resolveScene();
-    tickTimers();
-    tickMedia();
+    const locale = state.config.locale || undefined;
+    const dateKey = `${locale || ""}|${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const clockKey = `${dateKey}-${now.getHours()}:${now.getMinutes()}`;
+
+    if (clockKey !== state.lastClockKey) {
+      state.lastClockKey = clockKey;
+      els.clock.textContent = now.toLocaleTimeString(locale, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+      });
+      els.clock.dateTime = now.toISOString();
+      resolveScene();
+    }
+
+    if (dateKey !== state.lastDateKey) {
+      state.lastDateKey = dateKey;
+      els.date.textContent = now
+        .toLocaleDateString(locale, {
+          weekday: "long",
+          day: "numeric",
+          month: "long"
+        })
+        .toUpperCase();
+    }
+
+    if (state.timers.length) tickTimers();
+    if (state.media?.isPlaying) tickMedia();
+    if (state.cards.length) expireCards();
   }
 
   function renderWeather(temperature, weatherCode, location) {
@@ -135,10 +166,18 @@
     els.weatherLocation.textContent = location || "";
   }
 
-  async function loadBootstrap() {
+  async function loadBootstrap({ force = false } = {}) {
+    if (!force && state.scene === "night") {
+      state.bootstrapPending = true;
+      return;
+    }
+    state.bootstrapPending = false;
     try {
       const data = await fetchJson("/api/mirror/bootstrap", { cache: "no-store" });
       state.config = data.config && typeof data.config === "object" ? data.config : {};
+      state.lastClockKey = "";
+      state.lastDateKey = "";
+      tickClock();
       renderCalendar(Array.isArray(data.calendar) ? data.calendar : []);
       renderNews(Array.isArray(data.news) ? data.news : []);
       clearFrontendError("bootstrap");
@@ -307,9 +346,7 @@
     if (event.type === "pong") return;
     if (event.type === "state") setJarvisState(event.state);
     if (event.type === "status") setJarvisState(statusState(event.data), event.data);
-    if (event.type === "amplitude") {
-      document.documentElement.style.setProperty("--amp", Math.max(0, Math.min(1, Number(event.value) || 0)));
-    }
+    if (event.type === "amplitude") scheduleAmplitude(event.value);
     if (event.type === "provider") setProviderLabel(event.provider);
     if (event.type === "transcript") {
       setTranscript(event.role, event.text);
@@ -372,9 +409,11 @@
           ? "night"
           : "ambient";
     if (scene !== state.scene) {
+      const wasNight = state.scene === "night";
       state.scene = scene;
       document.body.dataset.scene = scene;
       els.sceneLabel.textContent = `${scene.toUpperCase()} SCENE`;
+      if (wasNight && state.bootstrapPending) loadBootstrap({ force: true });
     }
   }
 
@@ -398,6 +437,15 @@
         title: els.temperature.textContent,
         subtitle: els.weatherSummary.textContent
       });
+    }
+  }
+
+  function expireCards() {
+    const now = Date.now();
+    const active = state.cards.filter((card) => card.expires > now);
+    if (active.length !== state.cards.length) {
+      state.cards = active;
+      renderCards();
     }
   }
 
@@ -501,13 +549,15 @@
   }
 
   function renderTimers() {
-    els.timersPanel.hidden = !state.timers.length;
-    els.timerCount.textContent = `${state.timers.length} ACTIVE`;
-    els.timers.innerHTML = state.timers
-      .map(
-        (timer) =>
-          `<div class="timer-row"><span>${escape(timer.label)}</span><strong>${remaining(timer.endsAt - Date.now())}</strong></div>`
-      )
+    const now = Date.now();
+    const rows = state.timers.map((timer) => [timer.label, remaining(timer.endsAt - now)]);
+    const key = rows.map(([label, text]) => `${label}:${text}`).join("|");
+    if (key === state.lastTimersKey) return;
+    state.lastTimersKey = key;
+    els.timersPanel.hidden = !rows.length;
+    els.timerCount.textContent = `${rows.length} ACTIVE`;
+    els.timers.innerHTML = rows
+      .map(([label, text]) => `<div class="timer-row"><span>${escape(label)}</span><strong>${text}</strong></div>`)
       .join("");
   }
 
@@ -591,6 +641,17 @@
     els.metricRows.innerHTML = rows.join("");
   }
 
+  function scheduleHealthPoll() {
+    if (state.healthTimer) clearTimeout(state.healthTimer);
+    if (state.shuttingDown) return;
+    const wsOpen = state.socket?.readyState === WebSocket.OPEN;
+    const delay = wsOpen ? HEALTH_POLL_ONLINE_MS : HEALTH_POLL_OFFLINE_MS;
+    state.healthTimer = setTimeout(() => {
+      state.healthTimer = null;
+      pollHealth();
+    }, delay);
+  }
+
   async function pollHealth() {
     try {
       const started = performance.now();
@@ -609,6 +670,8 @@
       state.health.networkMs = Math.round(performance.now() - started);
     } catch {
       applyHealth({ ...state.health, backend: false });
+    } finally {
+      scheduleHealthPoll();
     }
   }
 
@@ -629,6 +692,9 @@
       { name: "display", ok: !state.frontendFaults.size }
     ];
     const fault = relevant.some((item) => !item.ok) || (state.health.networkMs || 0) > 2500;
+    const topologyKey = `${fault ? "1" : "0"}|${relevant.map((item) => (item.ok ? "1" : "0")).join("")}`;
+    if (topologyKey === state.lastTopologyKey) return;
+    state.lastTopologyKey = topologyKey;
     els.topology.hidden = !fault;
     els.topologyLabel.textContent = fault ? "ATTENTION" : "NOMINAL";
     els.components.innerHTML = relevant
@@ -669,6 +735,8 @@
   window.addEventListener("pagehide", () => {
     state.shuttingDown = true;
     stopHeartbeat();
+    if (state.healthTimer) clearTimeout(state.healthTimer);
+    state.healthTimer = null;
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
     state.socket?.close(1000, "page hidden");
@@ -689,14 +757,13 @@
   });
 
   loadTimers();
+  renderTimers();
   tickClock();
   setInterval(tickClock, 1000);
-  setInterval(renderCards, 1000);
-  setInterval(pollHealth, HEALTH_POLL_MS);
-  setInterval(loadBootstrap, BOOTSTRAP_REFRESH_MS);
+  setInterval(() => loadBootstrap(), BOOTSTRAP_REFRESH_MS);
   connect();
   pollHealth();
-  loadBootstrap();
+  loadBootstrap({ force: true });
 
   window.JarvisMirror = { handleEvent, parseTimer, addCard };
 })();

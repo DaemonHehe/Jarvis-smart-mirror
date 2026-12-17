@@ -51,6 +51,35 @@ def test_sign_off_phrase_avoids_english_substring_false_positives():
     assert bridge_api.is_sign_off_phrase("ขอบคุณจารวิสนะ") is True
 
 
+def test_wake_word_silence_gate_skips_extended_silence_and_preserves_hangover():
+    run, last = bridge_api.should_run_wake_inference(0.05, 10.0, 0.0, silence_gate=0.02, hangover_seconds=1.6)
+    assert run is True and last == 10.0
+
+    # Still inside hangover window after speech stops
+    run, last = bridge_api.should_run_wake_inference(0.0, 11.0, last, silence_gate=0.02, hangover_seconds=1.6)
+    assert run is True and last == 10.0
+
+    # Past hangover window in quiet room: skip ONNX inference
+    run, last = bridge_api.should_run_wake_inference(0.0, 12.0, last, silence_gate=0.02, hangover_seconds=1.6)
+    assert run is False and last == 10.0
+
+    # Gate disabled always runs inference
+    run, _ = bridge_api.should_run_wake_inference(0.0, 50.0, 0.0, silence_gate=0.0)
+    assert run is True
+
+
+def test_cached_html_reloads_when_file_changes(tmp_path):
+    html_file = tmp_path / "index.html"
+    html_file.write_text("<h1>v1</h1>", encoding="utf-8")
+    assert bridge_api._read_cached_html(html_file) == "<h1>v1</h1>"
+
+    html_file.write_text("<h1>v2</h1>", encoding="utf-8")
+    stat = html_file.stat()
+    import os
+    os.utime(html_file, (stat.st_atime + 2, stat.st_mtime + 2))
+    assert bridge_api._read_cached_html(html_file) == "<h1>v2</h1>"
+
+
 def test_bootstrap_urls_are_configuration_only():
     source = (ROOT / "backend" / "bridge_api.py").read_text(encoding="utf-8")
     assert 'os.environ.get("JARVIS_NEWS_FEED_URL"' in source

@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable
+from typing import Any, Callable, Iterable
 
 try:
     import numpy as np
@@ -141,12 +141,12 @@ class PcmRingBuffer:
     """Bounded recent microphone buffer used for same-utterance fallback."""
 
     def __init__(self, max_seconds: int = MAX_UTTERANCE_SECONDS):
-        self.max_bytes = INPUT_RATE * 2 * max_seconds
+        self.max_bytes = max(0, INPUT_RATE * 2 * max_seconds)
         self._chunks: deque[bytes] = deque()
         self._size = 0
 
     def append(self, chunk: bytes) -> None:
-        if not chunk:
+        if not chunk or self.max_bytes <= 0:
             return
         self._chunks.append(bytes(chunk))
         self._size += len(chunk)
@@ -154,6 +154,8 @@ class PcmRingBuffer:
             self._size -= len(self._chunks.popleft())
 
     def bytes(self) -> bytes:
+        if self.max_bytes <= 0 or not self._chunks:
+            return b""
         return b"".join(self._chunks)
 
     def clear(self) -> None:
@@ -322,6 +324,7 @@ class GeminiLiveProvider:
         audio: Any,
         client_factory: Callable[[str], Any] | None = None,
         sign_off: Callable[[str], bool] | None = None,
+        buffer_pcm: bool = True,
     ):
         self.settings = settings
         self.emit = emit
@@ -332,7 +335,7 @@ class GeminiLiveProvider:
         self.sign_off = sign_off or (lambda _text: False)
         self._stop = asyncio.Event()
         self._resume_handle: str | None = None
-        self._input_buffer = PcmRingBuffer()
+        self._input_buffer = PcmRingBuffer(max_seconds=MAX_UTTERANCE_SECONDS if buffer_pcm else 0)
         self._input_text = ""
         self._output_text = ""
         self._turns: list[tuple[str, str]] = []
@@ -419,7 +422,7 @@ class GeminiLiveProvider:
                         break
                 except _ResumeGeminiSession:
                     if not self._resume_handle or reconnect_attempts >= 2:
-                        raise ConnectionError("Gemini Live resumption unavailable")
+                        raise ConnectionError("Gemini Live resumption unavailable") from None
                     reconnect_attempts += 1
                     await self.emit({"type": "provider", "provider": self.name, "status": "connecting", "reason": None})
                     continue

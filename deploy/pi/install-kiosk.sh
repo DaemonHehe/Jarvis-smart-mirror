@@ -23,9 +23,10 @@ After=graphical-session.target network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${CHROMIUM} --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-extensions --disable-background-networking --disable-sync --disable-translate --disk-cache-size=33554432 --media-cache-size=16777216 --autoplay-policy=no-user-gesture-required ${MIRROR_URL}
+ExecStart=${CHROMIUM} --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-extensions --disable-background-networking --disable-sync --disable-translate --disable-dev-shm-usage --renderer-process-limit=1 --js-flags=--max-old-space-size=128 --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints --disk-cache-size=33554432 --media-cache-size=16777216 --autoplay-policy=no-user-gesture-required ${MIRROR_URL}
 Restart=always
 RestartSec=3
+MemoryHigh=420M
 
 [Install]
 WantedBy=default.target

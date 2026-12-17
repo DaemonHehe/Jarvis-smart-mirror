@@ -137,3 +137,34 @@ def test_pi5_all_in_one_contracts():
     assert "pageshow" in phone_js
     assert 'message.type === "pong"' in phone_js
     assert "syncProviderFromHealth" in phone_js
+    assert "requestAnimationFrame" in phone_js
+
+
+def test_pi5_resource_optimization_contracts():
+    mirror_js = (ROOT / "mirror-ui" / "app.js").read_text(encoding="utf-8")
+    for token in (
+        "lastClockKey",
+        "lastDateKey",
+        "lastTopologyKey",
+        "lastTimersKey",
+        "HEALTH_POLL_ONLINE_MS",
+        "requestAnimationFrame",
+    ):
+        assert token in mirror_js
+
+    mirror_css = (ROOT / "mirror-ui" / "styles.css").read_text(encoding="utf-8")
+    assert 'body[data-lite="true"] .orb::after' in mirror_css
+    assert 'body[data-scene="night"] .orb span' in mirror_css
+
+    installer = (ROOT / "deploy" / "pi" / "install-pi.sh").read_text(encoding="utf-8")
+    for flag in (
+        "OMP_NUM_THREADS=1",
+        "OPENBLAS_NUM_THREADS=1",
+        "MALLOC_ARENA_MAX=2",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--renderer-process-limit=1",
+        "--max-old-space-size=128",
+        "--disable-dev-shm-usage",
+        "MemoryMax=420M",
+    ):
+        assert flag in installer

@@ -35,6 +35,8 @@
   let protocolFaults = 0;
   let shuttingDown = false;
   let lastSocketActivity = 0;
+  let pendingTalk = 0;
+  let talkRafId = 0;
   const STALE_SOCKET_MS = 60000;
   const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   const expressions = ["neutral", "curious", "happy", "sleepy", "wink", "surprised", "focused", "excited", "music"];
@@ -166,8 +168,13 @@
     }
 
     if (message.type === "amplitude") {
-      const amplitude = Math.max(0, Math.min(1, Number(message.value) || 0));
-      face.style.setProperty("--talk", amplitude.toFixed(3));
+      pendingTalk = Math.max(0, Math.min(1, Number(message.value) || 0));
+      if (!talkRafId) {
+        talkRafId = window.requestAnimationFrame(() => {
+          talkRafId = 0;
+          face.style.setProperty("--talk", pendingTalk.toFixed(3));
+        });
+      }
       return;
     }
 

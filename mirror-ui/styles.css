@@ -363,3 +363,17 @@ body[data-lite="true"] .card {
   background: var(--glass-strong);
   box-shadow: none;
 }
+
+body[data-lite="true"] .orb {
+  will-change: transform;
+}
+
+body[data-lite="true"] .orb::after,
+body[data-lite="true"][data-state="speaking"] .orb::after {
+  box-shadow: none;
+}
+
+body[data-lite="true"][data-state="sleeping"] .orb span,
+body[data-scene="night"] .orb span {
+  animation: none;
+}

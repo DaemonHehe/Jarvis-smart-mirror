@@ -345,6 +345,52 @@ async def test_network_failure_carries_pcm_for_local_fallback():
 
 
 @pytest.mark.asyncio
+async def test_cloud_only_zero_buffer_mode_retains_no_pcm():
+    ring = PcmRingBuffer(max_seconds=0)
+    ring.append(b"\x01\x02" * 512)
+    assert ring.bytes() == b""
+
+    session = FakeSession(error=ConnectionError("socket closed"))
+    audio = FakeAudio()
+    provider = GeminiLiveProvider(
+        settings(idle_seconds=1),
+        emit=lambda _event: asyncio.sleep(0),
+        knowledge_search=lambda _query, _limit: asyncio.sleep(0, result=[]),
+        history=[],
+        audio=audio,
+        client_factory=lambda _key: FakeClient(session),
+        buffer_pcm=False,
+    )
+
+    with pytest.raises(GeminiLiveError) as error:
+        await provider.run()
+
+    assert error.value.reason == "network"
+    assert error.value.pcm == b""
+    assert audio.closed
+
+
+@pytest.mark.asyncio
+async def test_duplex_clear_output_serializes_with_in_flight_write():
+    pyaudio_module = FakePyAudioModule()
+    audio = PyAudioDuplex(pyaudio_module)
+    await audio.open()
+
+    await audio.write(b"\x00\x10" * 100)
+    await audio.write(b"\x00\x20" * 100)
+    await asyncio.to_thread(pyaudio_module.output_stream.write_started.wait, 0.2)
+
+    clear_task = asyncio.create_task(audio.clear_output())
+    await asyncio.sleep(0.01)
+    assert not clear_task.done()
+
+    pyaudio_module.output_stream.release_write.set()
+    await asyncio.wait_for(clear_task, timeout=0.5)
+    assert audio._output_queue.empty()
+    await audio.close()
+
+
+@pytest.mark.asyncio
 async def test_go_away_resumes_with_latest_session_handle():
     resume_update = SimpleNamespace(resumable=True, new_handle="resume-token")
     rotate_message = SimpleNamespace(

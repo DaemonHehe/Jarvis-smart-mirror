@@ -43,3 +43,17 @@ def test_knowledge_graph_truncates_oversized_top_rag_match_and_bounds_graph(tmp_
         assert len(bounded["nodes"]) == 2
     finally:
         kg.close()
+
+
+def test_knowledge_graph_configures_bounded_sqlite_pragmas(tmp_path):
+    kg = KnowledgeGraph(db_path=str(tmp_path / "kg_pragmas.db"))
+    try:
+        cache_size = kg._conn.execute("PRAGMA cache_size").fetchone()[0]
+        synchronous = kg._conn.execute("PRAGMA synchronous").fetchone()[0]
+        journal_limit = kg._conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+        assert cache_size == -1024
+        assert synchronous == 1  # NORMAL
+        assert journal_limit == 1048576
+    finally:
+        kg.close()
+        assert kg._conn is None

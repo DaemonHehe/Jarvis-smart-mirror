@@ -69,7 +69,12 @@ nano .env   # set GEMINI_API_KEY=<your-key>
 systemctl --user restart jarvis-backend
 ```
 
-This installs only the lean dependencies in [backend/requirements-pi.txt](backend/requirements-pi.txt) (skipping `faster-whisper` and `ollama`), sets `JARVIS_ENABLE_LOCAL_FALLBACK=0`, and enables both `jarvis-backend.service` (capped at 450 MB RAM) and `jarvis-mirror-kiosk.service` with low-memory Chromium flags. Set `JARVIS_MIRROR_LITE=1` before running `install-pi.sh` to disable glass blur (`?lite=1`) if you want extra compositor headroom.
+This installs only the lean dependencies in [backend/requirements-pi.txt](backend/requirements-pi.txt) (skipping `faster-whisper` and `ollama`), sets `JARVIS_ENABLE_LOCAL_FALLBACK=0`, caps native thread pools (`OMP_NUM_THREADS=1`, `MALLOC_ARENA_MAX=2`), and enables both `jarvis-backend.service` (`MemoryMax=420M`) and `jarvis-mirror-kiosk.service` with single-renderer/128 MB V8 heap Chromium flags and `?lite=1` enabled by default (set `JARVIS_MIRROR_LITE=0` to keep full glass blur).
+
+For maximum headroom on 1 GB RAM:
+
+- Enable compressed in-RAM `zram` (`PERCENT=50`, `ALGO=zstd` in `/etc/default/zramswap`) and disable disk swap (`sudo dphys-swapfile swapoff && sudo systemctl disable dphys-swapfile`).
+- On Raspberry Pi OS Lite (64-bit), you can launch Chromium inside `cage` instead of a full desktop environment to save an additional ~120–160 MB RAM.
 
 Useful commands on the Pi:
 
