@@ -113,3 +113,27 @@ def test_phone_face_handles_protocol_and_runtime_failures():
         "motionPreference.addListener",
     ):
         assert contract in source
+
+
+def test_pi5_all_in_one_contracts():
+    pi_lines = [
+        line.strip().lower()
+        for line in (ROOT / "backend" / "requirements-pi.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    pi_reqs = "\n".join(pi_lines)
+    assert "openwakeword" in pi_reqs
+    assert "google-genai" in pi_reqs
+    assert "faster-whisper" not in pi_reqs
+    assert "ollama" not in pi_reqs
+
+    mirror_js = (ROOT / "mirror-ui" / "app.js").read_text(encoding="utf-8")
+    assert "BOOTSTRAP_REFRESH_MS" in mirror_js
+    assert "pageshow" in mirror_js
+    assert 'event.type === "pong"' in mirror_js
+    assert 'dataset.lite = "true"' in mirror_js
+
+    phone_js = (ROOT / "phone-face" / "app.js").read_text(encoding="utf-8")
+    assert "pageshow" in phone_js
+    assert 'message.type === "pong"' in phone_js
+    assert "syncProviderFromHealth" in phone_js

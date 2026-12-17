@@ -5,20 +5,20 @@
 This repository owns the complete Jarvis application. It does not vendor or execute MagicMirror, Electron, or third-party MagicMirror modules.
 
 ```text
-MSI laptop
-  OpenWakeWord -> Gemini Live
-               -> Whisper -> Ollama -> Edge-TTS fallback
+Backend host (Raspberry Pi 5 1 GB all-in-one OR MSI/PC laptop)
+  OpenWakeWord -> Gemini Live (cloud-only on Pi 5 via JARVIS_ENABLE_LOCAL_FALLBACK=0)
+               -> Whisper -> Ollama -> Edge-TTS fallback (optional on PC/MSI)
   FastAPI :8000
-    /mirror      standalone Pi UI
+    /mirror      standalone kiosk UI (optional ?lite=1 low-RAM mode)
     /face        standalone phone UI
     /dashboard   diagnostics UI
-    /ws          normalized event stream
-    /api/*       health, content, pipeline, and knowledge APIs
+    /ws          normalized event stream (+ ping/pong keepalive)
+    /api/*       health, cached bootstrap content, pipeline, and knowledge APIs
 
-Raspberry Pi                 Phone
-  Chromium kiosk               Mobile browser/PWA
-  GET /mirror                  GET /face
-  one WebSocket                one WebSocket
+Display (same Pi 5 or thin Pi)   Phone
+  Chromium kiosk                 Mobile browser/PWA
+  GET /mirror                    GET /face
+  one WebSocket                  one WebSocket
 ```
 
 The MSI is authoritative for conversation and persistent data. Frontends retain only presentation state and local display preferences. The Pi retains timer countdowns in browser storage so a display refresh does not discard an active visual timer.

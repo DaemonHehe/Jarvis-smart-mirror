@@ -133,7 +133,7 @@ class KnowledgeGraph:
         content: str,
         tags: Optional[list[str]] = None,
     ) -> int:
-        """Store a user-created knowledge note.
+        """Store a user-created knowledge note and auto-link related nodes.
 
         Args:
             title: Note title.
@@ -153,17 +153,20 @@ class KnowledgeGraph:
         )
         node_id = cursor.lastrowid
         self._conn.commit()
+        self._auto_link(node_id, f"{title} {content}")
         return node_id
 
     @synchronized
     def link_nodes(self, node_id_a: int, node_id_b: int, relation: str = "related") -> None:
-        """Create a bidirectional edge between two nodes.
+        """Create a bidirectional edge between two distinct nodes.
 
         Args:
             node_id_a: First node ID.
             node_id_b: Second node ID.
             relation: Relationship label (default: 'related').
         """
+        if node_id_a == node_id_b:
+            return
         ts = time.time()
         try:
             self._conn.execute(
@@ -252,7 +255,7 @@ class KnowledgeGraph:
         """Retrieve relevant knowledge context for LLM prompt augmentation (RAG).
 
         Searches the graph for nodes matching the query and formats them into
-        a context string suitable for injection into a Llama 3.2 prompt.
+        a context string suitable for injection into a prompt.
 
         Args:
             query: The user's current query to find context for.
@@ -271,12 +274,19 @@ class KnowledgeGraph:
 
         for node in results:
             if node["type"] == "conversation":
-                entry = f"[Previous conversation] User asked: \"{node.get('user_text', '')}\"\nAssistant replied: \"{node.get('assistant_text', '')}\""
+                entry = (
+                    f"[Previous conversation] User asked: \"{node.get('user_text', '')}\"\n"
+                    f"Assistant replied: \"{node.get('assistant_text', '')}\""
+                )
             else:
                 entry = f"[Knowledge note: {node['title']}] {node['content']}"
 
-            if char_count + len(entry) > max_chars:
-                break
+            remaining = max_chars - char_count
+            if len(entry) > remaining:
+                if not context_parts and remaining > 32:
+                    entry = entry[: remaining - 3].rstrip() + "..."
+                else:
+                    continue
 
             context_parts.append(entry)
             char_count += len(entry)
@@ -287,13 +297,17 @@ class KnowledgeGraph:
         return "--- Relevant Context ---\n" + "\n\n".join(context_parts) + "\n--- End Context ---"
 
     @synchronized
-    def get_graph_data(self) -> dict:
-        """Return full graph structure for visualization.
+    def get_graph_data(self, limit: int = 500) -> dict:
+        """Return bounded graph structure for visualization.
 
         Returns:
             Dict with 'nodes' and 'edges' lists suitable for vis-network or similar.
         """
-        nodes = self._conn.execute("SELECT * FROM nodes ORDER BY timestamp DESC").fetchall()
+        nodes = self._conn.execute(
+            "SELECT * FROM nodes ORDER BY timestamp DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        node_ids = {n["id"] for n in nodes}
         edges = self._conn.execute(
             "SELECT DISTINCT MIN(id) as id, source_id, target_id, relation, timestamp FROM edges GROUP BY MIN(source_id, target_id), MAX(source_id, target_id), relation"
         ).fetchall()
@@ -309,6 +323,7 @@ class KnowledgeGraph:
                     "timestamp": e["timestamp"],
                 }
                 for e in edges
+                if e["source_id"] in node_ids and e["target_id"] in node_ids
             ],
         }
 

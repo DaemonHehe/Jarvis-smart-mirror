@@ -2,6 +2,9 @@
 set -euo pipefail
 
 MIRROR_URL="${JARVIS_MIRROR_URL:-http://127.0.0.1:8000/mirror}"
+if [[ "${JARVIS_MIRROR_LITE:-0}" == "1" ]]; then
+  MIRROR_URL="${MIRROR_URL}?lite=1"
+fi
 SERVICE_DIR="${HOME}/.config/systemd/user"
 SERVICE_FILE="${SERVICE_DIR}/jarvis-mirror-kiosk.service"
 
@@ -20,7 +23,7 @@ After=graphical-session.target network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${CHROMIUM} --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble --autoplay-policy=no-user-gesture-required ${MIRROR_URL}
+ExecStart=${CHROMIUM} --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-extensions --disable-background-networking --disable-sync --disable-translate --disk-cache-size=33554432 --media-cache-size=16777216 --autoplay-policy=no-user-gesture-required ${MIRROR_URL}
 Restart=always
 RestartSec=3
 

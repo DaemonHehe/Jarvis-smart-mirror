@@ -26,6 +26,7 @@ class DashboardApp {
 		this.graphNodes = null;
 		this.graphEdges = null;
 		this.currentNodeData = {};
+		this.selectedNodeId = null;
 		this.pipelineStages = {};
 		this.searchDebounce = null;
 
@@ -39,8 +40,24 @@ class DashboardApp {
 		this.initModals();
 		this.initSearch();
 		this.connectWebSocket();
+		this.fetchHealth();
 		this.fetchGraphData();
 		this.fetchPipelineHistory();
+	}
+
+	async fetchHealth () {
+		try {
+			const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
+			if (!res.ok) return;
+			const health = await res.json();
+			const label = document.getElementById("providerLabel");
+			const cloudActive = health.conversation_provider === "gemini-live";
+			label.textContent = cloudActive ? "CLOUD" : "LOCAL";
+			label.classList.toggle("is-cloud", cloudActive);
+			label.classList.toggle("is-local", !cloudActive);
+		} catch (e) {
+			console.error("Failed to fetch health:", e);
+		}
 	}
 
 	// ── WebSocket ──
@@ -214,9 +231,24 @@ class DashboardApp {
 			}
 		});
 
-		// Close detail button
+		// Close & delete detail buttons
 		document.getElementById("btnCloseDetail").addEventListener("click", () => this.hideNodeDetail());
+		document.getElementById("btnDeleteNode").addEventListener("click", () => this.deleteSelectedNode());
 		document.getElementById("btnRefreshGraph").addEventListener("click", () => this.fetchGraphData());
+	}
+
+	async deleteSelectedNode () {
+		if (!this.selectedNodeId) return;
+		const nodeId = this.selectedNodeId;
+		try {
+			const res = await fetch(`${API_BASE}/api/knowledge/nodes/${nodeId}`, { method: "DELETE" });
+			if (res.ok) {
+				this.hideNodeDetail();
+				this.fetchGraphData();
+			}
+		} catch (e) {
+			console.error("Failed to delete node:", e);
+		}
 	}
 
 	async fetchGraphData () {
@@ -294,6 +326,7 @@ class DashboardApp {
 
 		if (!nodeData) return;
 
+		this.selectedNodeId = nodeId;
 		const panel = document.getElementById("nodeDetail");
 		document.getElementById("detailTitle").textContent = nodeData.title;
 
@@ -342,6 +375,7 @@ class DashboardApp {
 	}
 
 	hideNodeDetail () {
+		this.selectedNodeId = null;
 		document.getElementById("nodeDetail").style.display = "none";
 	}
 
@@ -446,6 +480,16 @@ class DashboardApp {
 
 	initPipelineViz () {
 		this.renderPipelineGraph();
+		const triggerBtn = document.getElementById("btnTriggerPipeline");
+		if (triggerBtn) {
+			triggerBtn.addEventListener("click", async () => {
+				try {
+					await fetch(`${API_BASE}/trigger`, { method: "POST" });
+				} catch (e) {
+					console.error("Failed to trigger pipeline:", e);
+				}
+			});
+		}
 	}
 
 	renderPipelineGraph () {

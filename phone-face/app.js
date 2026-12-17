@@ -34,6 +34,8 @@
   let behaviorStep = 0;
   let protocolFaults = 0;
   let shuttingDown = false;
+  let lastSocketActivity = 0;
+  const STALE_SOCKET_MS = 60000;
   const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   const expressions = ["neutral", "curious", "happy", "sleepy", "wink", "surprised", "focused", "excited", "music"];
   const tapExpressions = ["curious", "happy", "surprised", "excited", "wink"];
@@ -149,6 +151,8 @@
   function handleMessage (message) {
     if (!message || typeof message !== "object" || Array.isArray(message) || typeof message.type !== "string") return;
 
+    if (message.type === "pong") return;
+
     if (message.type === "state") {
       const state = message.state === "listening-followup" ? "listening" : String(message.state || "sleeping");
       setState(state);
@@ -207,10 +211,16 @@
     socket.addEventListener("open", () => {
       reconnectDelay = 1000;
       protocolFaults = 0;
+      lastSocketActivity = Date.now();
       setConnected(true);
+      syncProviderFromHealth();
       stopHeartbeat();
       heartbeatTimer = window.setInterval(() => {
         if (socket?.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - lastSocketActivity > STALE_SOCKET_MS) {
+          socket.close();
+          return;
+        }
         try {
           socket.send(JSON.stringify({ action: "ping" }));
         } catch {
@@ -220,6 +230,7 @@
     });
 
     socket.addEventListener("message", (event) => {
+      lastSocketActivity = Date.now();
       if (typeof event.data !== "string" || event.data.length > 131072) {
         protocolFaults += 1;
         if (protocolFaults >= 3) reportDisplayError();
@@ -242,6 +253,19 @@
     });
 
     socket.addEventListener("error", () => socket?.close());
+  }
+
+  async function syncProviderFromHealth () {
+    try {
+      const res = await fetch("/health", { cache: "no-store" });
+      if (!res.ok) return;
+      const health = await res.json();
+      if (health && health.conversation_provider) {
+        providerLabel.textContent = health.conversation_provider === "gemini-live" ? "CLOUD" : "LOCAL";
+      }
+    } catch {
+      // Ignore transient health poll errors.
+    }
   }
 
   async function keepScreenAwake () {
@@ -297,13 +321,22 @@
   face.addEventListener("click", reactToTap);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      shuttingDown = false;
       keepScreenAwake();
       scheduleBlink();
       scheduleIdleExpression();
+      if (!socket || socket.readyState === WebSocket.CLOSED) connect();
     } else {
       blinkTimer = clearTimer(blinkTimer);
       idleTimer = clearTimer(idleTimer);
     }
+  });
+  window.addEventListener("pageshow", () => {
+    shuttingDown = false;
+    keepScreenAwake();
+    scheduleBlink();
+    scheduleIdleExpression();
+    connect();
   });
   const handleMotionChange = () => {
     scheduleBlink();

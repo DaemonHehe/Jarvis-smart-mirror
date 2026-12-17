@@ -26,7 +26,7 @@ sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
 # Ensure bridge_api can be imported
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backend"))
 import bridge_api
 
 HOST = "127.0.0.1"
@@ -61,7 +61,7 @@ async def wait_for_idle(timeout: float = 10.0) -> bool:
     return False
 
 
-async def test_suite_1_concurrent_clients(num_clients: int = 20) -> dict:
+async def run_suite_1_concurrent_clients(num_clients: int = 20) -> dict:
     """
     Suite 1: Connect N WebSocket clients simultaneously, trigger pipeline, and verify all
     clients receive all 6 broadcast frames in correct chronological order without dropping frames.
@@ -146,7 +146,7 @@ async def test_suite_1_concurrent_clients(num_clients: int = 20) -> dict:
     }
 
 
-async def test_suite_2_heavy_trigger_pounding(http_burst: int = 50, ws_burst: int = 50) -> dict:
+async def run_suite_2_heavy_trigger_pounding(http_burst: int = 50, ws_burst: int = 50) -> dict:
     """
     Suite 2: Fire a concurrent burst of HTTP POST /trigger requests and WS trigger messages.
     Verify that pipeline_lock allows EXACTLY 1 cycle to execute, rejecting all concurrent attempts gracefully,
@@ -245,7 +245,7 @@ async def test_suite_2_heavy_trigger_pounding(http_burst: int = 50, ws_burst: in
     }
 
 
-async def test_suite_3_ping_pong_responsiveness(ping_interval_ms: float = 50.0) -> dict:
+async def run_suite_3_ping_pong_responsiveness(ping_interval_ms: float = 50.0) -> dict:
     """
     Suite 3: Continuously send WebSocket ping frames every 50ms while full AI pipeline execution
     is running in background. Measure ping/pong round-trip latency (RTT) to confirm max latency < 50ms.
@@ -350,9 +350,9 @@ async def main():
     res3 = None
 
     try:
-        res1 = await test_suite_1_concurrent_clients(num_clients=20)
-        res2 = await test_suite_2_heavy_trigger_pounding(http_burst=50, ws_burst=50)
-        res3 = await test_suite_3_ping_pong_responsiveness(ping_interval_ms=50.0)
+        res1 = await run_suite_1_concurrent_clients(num_clients=20)
+        res2 = await run_suite_2_heavy_trigger_pounding(http_burst=50, ws_burst=50)
+        res3 = await run_suite_3_ping_pong_responsiveness(ping_interval_ms=50.0)
 
         print("\n" + "=" * 70)
         print("    STRESS TEST HARNESS SUMMARY RESULTS (Milestone 1 - bridge_api)    ")

@@ -79,7 +79,10 @@
           <div class="dash-node-detail" id="nodeDetail" style="display: none;">
             <div class="dash-node-detail-header">
               <h3 id="detailTitle">Node Title</h3>
-              <button class="dash-btn-icon" id="btnCloseDetail">✕</button>
+              <div>
+                <button class="dash-btn-icon" id="btnDeleteNode" title="Delete node" aria-label="Delete node">🗑</button>
+                <button class="dash-btn-icon" id="btnCloseDetail" aria-label="Close detail">✕</button>
+              </div>
             </div>
             <div class="dash-node-detail-meta">
               <span class="dash-badge" id="detailType">conversation</span>
@@ -97,7 +100,10 @@
     <div class="dash-panel" id="panelPipeline" role="region" aria-labelledby="tabPipeline">
       <!-- Pipeline Graph -->
       <div class="dash-card dash-pipeline-card">
-        <h3 class="dash-card-title">Live Pipeline State</h3>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <h3 class="dash-card-title">Live Pipeline State</h3>
+          <button class="dash-btn dash-btn-primary" id="btnTriggerPipeline" style="width: auto; padding: 6px 14px;">▶ Trigger Cycle</button>
+        </div>
         <div class="dash-pipeline-graph" id="pipelineGraph"></div>
       </div>
 

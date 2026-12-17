@@ -293,6 +293,10 @@ async def test_multilingual_turn_emits_transcripts_audio_and_response():
     assert any(event.get("type") == "provider" and event.get("status") == "active" for event in events)
     assert any(event.get("type") == "response" for event in events)
     assert sum(event.get("type") == "response" for event in events) == 1
+    latency_events = [event for event in events if event.get("type") == "latency"]
+    assert len(latency_events) == 1
+    assert "total_roundtrip_ms" in latency_events[0]["metrics"]
+    assert "ttft_tts_audio_ms" in latency_events[0]["metrics"]
 
 
 @pytest.mark.asyncio

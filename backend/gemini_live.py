@@ -7,8 +7,14 @@ from collections import deque
 from dataclasses import dataclass
 import logging
 import os
+import threading
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
     from conversation_providers import ConversationResult, EmitEvent, KnowledgeSearch
@@ -103,12 +109,19 @@ def classify_provider_error(error: BaseException) -> str:
 
 
 def pcm_rms(pcm: bytes) -> float:
-    """Calculate a dependency-free normalized RMS value for signed 16-bit PCM."""
+    """Calculate a normalized RMS value for signed 16-bit PCM (vectorized when NumPy is available)."""
     if len(pcm) < 2:
         return 0.0
-    sample_count = len(pcm) // 2
+    usable = len(pcm) - (len(pcm) % 2)
+    if np is not None:
+        samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32)
+        if samples.size == 0:
+            return 0.0
+        rms = float(np.sqrt(np.mean(samples * samples))) / 32768.0
+        return min(1.0, rms)
+    sample_count = usable // 2
     total = 0
-    for index in range(0, sample_count * 2, 2):
+    for index in range(0, usable, 2):
         sample = int.from_bytes(pcm[index:index + 2], "little", signed=True)
         total += sample * sample
     return min(1.0, (total / sample_count) ** 0.5 / 32768.0)
@@ -149,13 +162,22 @@ class PcmRingBuffer:
 
 
 class PyAudioDuplex:
-    """Blocking PyAudio streams exposed through async methods."""
+    """Blocking PyAudio streams exposed through async methods with serialized output access."""
 
-    def __init__(self, pyaudio_module: Any):
+    def __init__(
+        self,
+        pyaudio_module: Any,
+        *,
+        input_device_index: int | None = None,
+        output_device_index: int | None = None,
+    ):
         self._pyaudio_module = pyaudio_module
+        self._input_device_index = input_device_index
+        self._output_device_index = output_device_index
         self._pa = None
         self._input = None
         self._output = None
+        self._output_lock = threading.Lock()
         self._output_queue: asyncio.Queue[bytes] | None = None
         self._writer_task: asyncio.Task[None] | None = None
 
@@ -163,22 +185,39 @@ class PyAudioDuplex:
         if self._pyaudio_module is None:
             raise GeminiLiveError("configuration")
         self._pa = self._pyaudio_module.PyAudio()
-        self._input = self._pa.open(
-            format=self._pyaudio_module.paInt16,
-            channels=1,
-            rate=INPUT_RATE,
-            input=True,
-            frames_per_buffer=INPUT_CHUNK_FRAMES,
-        )
-        self._output = self._pa.open(
-            format=self._pyaudio_module.paInt16,
-            channels=1,
-            rate=OUTPUT_RATE,
-            output=True,
-            frames_per_buffer=OUTPUT_RATE * INPUT_CHUNK_MS // 1000,
-        )
+        input_kwargs: dict[str, Any] = {
+            "format": self._pyaudio_module.paInt16,
+            "channels": 1,
+            "rate": INPUT_RATE,
+            "input": True,
+            "frames_per_buffer": INPUT_CHUNK_FRAMES,
+        }
+        if self._input_device_index is not None:
+            input_kwargs["input_device_index"] = self._input_device_index
+        output_kwargs: dict[str, Any] = {
+            "format": self._pyaudio_module.paInt16,
+            "channels": 1,
+            "rate": OUTPUT_RATE,
+            "output": True,
+            "frames_per_buffer": OUTPUT_RATE * INPUT_CHUNK_MS // 1000,
+        }
+        if self._output_device_index is not None:
+            output_kwargs["output_device_index"] = self._output_device_index
+        self._input = self._pa.open(**input_kwargs)
+        self._output = self._pa.open(**output_kwargs)
         self._output_queue = asyncio.Queue(maxsize=PLAYBACK_QUEUE_CHUNKS)
         self._writer_task = asyncio.create_task(self._write_output())
+
+    def _safe_write_output(self, chunk: bytes) -> None:
+        with self._output_lock:
+            if self._output is not None:
+                self._output.write(chunk)
+
+    def _safe_restart_output(self) -> None:
+        with self._output_lock:
+            if self._output is not None:
+                self._output.stop_stream()
+                self._output.start_stream()
 
     async def _write_output(self) -> None:
         loop = asyncio.get_running_loop()
@@ -188,7 +227,7 @@ class PyAudioDuplex:
             chunk = await self._output_queue.get()
             try:
                 if self._output is not None:
-                    await loop.run_in_executor(None, self._output.write, chunk)
+                    await loop.run_in_executor(None, self._safe_write_output, chunk)
             finally:
                 self._output_queue.task_done()
 
@@ -222,8 +261,7 @@ class PyAudioDuplex:
                 except asyncio.QueueEmpty:
                     break
         if self._output is not None:
-            await asyncio.get_running_loop().run_in_executor(None, self._output.stop_stream)
-            await asyncio.get_running_loop().run_in_executor(None, self._output.start_stream)
+            await asyncio.get_running_loop().run_in_executor(None, self._safe_restart_output)
 
     async def close(self) -> None:
         if self._writer_task is not None:
@@ -231,17 +269,23 @@ class PyAudioDuplex:
             await asyncio.gather(self._writer_task, return_exceptions=True)
             self._writer_task = None
         self._output_queue = None
-        for stream in (self._input, self._output):
-            if stream is not None:
+        if self._input is not None:
+            try:
+                self._input.stop_stream()
+                self._input.close()
+            except Exception:
+                pass
+        with self._output_lock:
+            if self._output is not None:
                 try:
-                    stream.stop_stream()
-                    stream.close()
+                    self._output.stop_stream()
+                    self._output.close()
                 except Exception:
                     pass
+            self._output = None
         if self._pa is not None:
             self._pa.terminate()
         self._input = None
-        self._output = None
         self._pa = None
 
 
@@ -295,6 +339,8 @@ class GeminiLiveProvider:
         self._output_started = False
         self._synthesis_started = False
         self._turn_finalized = False
+        self._turn_started_at: float | None = None
+        self._first_output_at: float | None = None
 
     @staticmethod
     def _default_client_factory(api_key: str) -> Any:
@@ -412,18 +458,22 @@ class GeminiLiveProvider:
         async def send_audio() -> None:
             from google.genai import types
 
+            last_amp_emit = 0.0
             while not self._stop.is_set():
                 chunk = await self.audio.read()
                 self._input_buffer.append(chunk)
-                await self.emit({
-                    "type": "amplitude",
-                    "value": round(pcm_rms(chunk), 3),
-                    "source": "mic",
-                    "timestamp": time.time(),
-                })
                 await session.send_realtime_input(
                     audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={INPUT_RATE}")
                 )
+                now_mono = time.monotonic()
+                if now_mono - last_amp_emit >= 0.08:
+                    last_amp_emit = now_mono
+                    await self.emit({
+                        "type": "amplitude",
+                        "value": round(pcm_rms(chunk), 3),
+                        "source": "mic",
+                        "timestamp": time.time(),
+                    })
 
         async def receive_messages() -> None:
             try:
@@ -489,6 +539,8 @@ class GeminiLiveProvider:
             self._output_started = False
             self._synthesis_started = False
             self._turn_finalized = False
+            self._turn_started_at = time.time()
+            self._first_output_at = None
             await self.emit({"type": "status", "data": "Listening..."})
             await self.emit({"type": "state", "state": "listening-followup", "timestamp": time.time()})
 
@@ -503,6 +555,8 @@ class GeminiLiveProvider:
         input_transcription = getattr(content, "input_transcription", None)
         if input_transcription and getattr(input_transcription, "text", None):
             self._turn_finalized = False
+            if self._turn_started_at is None:
+                self._turn_started_at = time.time()
             self._input_text = merge_transcript(
                 self._input_text,
                 getattr(input_transcription, "text", ""),
@@ -547,9 +601,10 @@ class GeminiLiveProvider:
                     await self.emit({"type": "metric", "event": "tts_start", "timestamp": time.time()})
                 if not self._output_started:
                     self._output_started = True
+                    self._first_output_at = time.time()
                     await self.emit({"type": "status", "data": "Speaking..."})
                     await self.emit({"type": "state", "state": "speaking", "timestamp": time.time()})
-                    await self.emit({"type": "metric", "event": "first_tts_audio", "timestamp": time.time()})
+                    await self.emit({"type": "metric", "event": "first_tts_audio", "timestamp": self._first_output_at})
                 await self.audio.write(audio_data)
                 await self.emit({
                     "type": "amplitude",
@@ -587,6 +642,17 @@ class GeminiLiveProvider:
                 "assistant": self._output_text,
                 "session_active": not self.sign_off(self._input_text),
             })
+            now_ts = time.time()
+            turn_metrics: dict[str, float] = {}
+            if self._turn_started_at is not None:
+                turn_metrics["total_roundtrip_ms"] = round((now_ts - self._turn_started_at) * 1000, 1)
+                if self._first_output_at is not None:
+                    turn_metrics["ttft_tts_audio_ms"] = round(
+                        max(0.0, (self._first_output_at - self._turn_started_at) * 1000),
+                        1,
+                    )
+            if turn_metrics:
+                await self.emit({"type": "latency", "metrics": turn_metrics})
 
         if self.sign_off(self._input_text):
             self._stop.set()
@@ -597,6 +663,8 @@ class GeminiLiveProvider:
         self._output_text = ""
         self._output_started = False
         self._synthesis_started = False
+        self._turn_started_at = None
+        self._first_output_at = None
         await self.emit({"type": "state", "state": "listening-followup", "timestamp": time.time()})
         await self.emit({"type": "status", "data": "Idle"})
 

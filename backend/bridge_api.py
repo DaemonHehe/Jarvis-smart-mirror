@@ -14,6 +14,7 @@ Extended with:
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
+from datetime import datetime, timezone
 import io
 import json
 import logging
@@ -24,9 +25,13 @@ import sys
 import time
 import threading
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import wave
-import xml.etree.ElementTree as ET
+try:
+    import defusedxml.ElementTree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 
 import numpy as np
@@ -69,7 +74,40 @@ def env_float(name: str, default: float, minimum: float, maximum: float) -> floa
     return max(minimum, min(maximum, value))
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def env_optional_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def is_local_fallback_enabled() -> bool:
+    """Return False in cloud-only mode (e.g. Raspberry Pi 5 1 GB with Gemini Live)."""
+    return env_bool("JARVIS_ENABLE_LOCAL_FALLBACK", True)
+
+
+def is_wake_word_enabled() -> bool:
+    """Allow disabling local wake word independently of Whisper/Ollama."""
+    return env_bool("JARVIS_ENABLE_WAKE_WORD", True)
+
+
 MAX_WS_MESSAGE_BYTES = env_int("JARVIS_MAX_WS_MESSAGE_BYTES", 16384, 1024, 1048576)
+BOOTSTRAP_CACHE_SECONDS = env_int("JARVIS_BOOTSTRAP_CACHE_SECONDS", 300, 0, 3600)
 FOLLOWUP_TIMEOUT_SECONDS = env_float("JARVIS_FOLLOWUP_TIMEOUT_SECONDS", 10.0, 1.0, 300.0)
 SPEECH_END_SILENCE_MS = env_int("JARVIS_SPEECH_END_SILENCE_MS", 650, 300, 2000)
 MAX_UTTERANCE_SECONDS = env_int("JARVIS_MAX_UTTERANCE_SECONDS", 15, 3, 30)
@@ -104,6 +142,12 @@ mic_free_event.set()
 # Threading event for barge-in signaling
 barge_in_event = threading.Event()
 
+# Threading event to stop background hardware threads cleanly on shutdown
+shutdown_event = threading.Event()
+
+# TTL cache for mirror bootstrap feeds (RSS, ICS, Open-Meteo weather)
+_bootstrap_cache: dict[str, tuple[float, Any]] = {}
+
 # Knowledge Graph & Pipeline Tracker
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("JARVIS_KG_DB", os.path.join(BASE_DIR, "knowledge_graph.db"))
@@ -126,13 +170,17 @@ class LocalAudioOutput:
         if pyaudio is None:
             return False
         self._pa = pyaudio.PyAudio()
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=16000,
-            output=True,
-            frames_per_buffer=1024,
-        )
+        open_kwargs: dict[str, Any] = {
+            "format": pyaudio.paInt16,
+            "channels": 1,
+            "rate": 16000,
+            "output": True,
+            "frames_per_buffer": 1024,
+        }
+        output_device = env_optional_int("JARVIS_AUDIO_OUTPUT_DEVICE")
+        if output_device is not None:
+            open_kwargs["output_device_index"] = output_device
+        self._stream = self._pa.open(**open_kwargs)
         return True
 
     async def write(self, chunk: bytes) -> bool:
@@ -216,9 +264,12 @@ def is_sign_off_phrase(text: str) -> bool:
         return False
     for phrase in SIGN_OFF_PHRASES:
         norm_phrase = normalize_phrase(phrase)
-        if norm_phrase and (
+        if not norm_phrase:
+            continue
+        has_non_ascii = any(ord(ch) > 127 for ch in norm_phrase)
+        if (
             re.search(r'\b' + re.escape(norm_phrase) + r'\b', norm_text)
-            or (" " not in norm_phrase and norm_phrase in norm_text)
+            or (has_non_ascii and " " not in norm_phrase and norm_phrase in norm_text)
         ):
             return True
     return False
@@ -304,14 +355,25 @@ async def lifespan(app: FastAPI):
     global trigger_queue, pipeline_lock
     trigger_queue = asyncio.Queue()
     pipeline_lock = asyncio.Lock()
+    shutdown_event.clear()
+    mic_free_event.set()
     logger.info("Starting up ML pipeline bridge API...")
     app.state.whisper = None
     app.state.llm_client = None
     app.state.llm_type = os.environ.get("LLM_BACKEND", "ollama").lower()
     app.state.gemini_settings = GeminiSettings.from_env()
+    app.state.local_fallback_enabled = is_local_fallback_enabled()
     app.state.active_conversation_provider = None
+    skip_model_loading = os.environ.get("SKIP_MODEL_LOADING") == "1"
+    load_local_models = (
+        not skip_model_loading
+        and app.state.local_fallback_enabled
+        and os.environ.get("SKIP_LOCAL_MODELS") != "1"
+    )
+    start_wake_word = not skip_model_loading and is_wake_word_enabled()
+    app.state.wake_word_enabled = start_wake_word
 
-    if os.environ.get("SKIP_MODEL_LOADING") != "1":
+    if load_local_models:
         # Pre-load Faster-Whisper globally
         try:
             from faster_whisper import WhisperModel
@@ -347,6 +409,8 @@ async def lifespan(app: FastAPI):
                 logger.info("Ollama model successfully warmed up and resident in memory.")
             except Exception as e:
                 logger.warning(f"Ollama warm-up non-critical notice: {e}")
+    elif not app.state.local_fallback_enabled:
+        logger.info("Cloud-only mode active (JARVIS_ENABLE_LOCAL_FALLBACK=0): skipping local Whisper/Ollama models.")
 
     app.state.kg = kg
     app.state.tracker = tracker
@@ -359,10 +423,15 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
-    if os.environ.get("SKIP_MODEL_LOADING") != "1":
+    ww_thread = None
+    if start_wake_word:
         # Start Wake Word Listener Thread in background if enabled
         loop = asyncio.get_running_loop()
-        ww_thread = threading.Thread(target=wake_word_listener, args=(loop, trigger_queue, mic_free_event), daemon=True)
+        ww_thread = threading.Thread(
+            target=wake_word_listener,
+            args=(loop, trigger_queue, mic_free_event, shutdown_event),
+            daemon=True,
+        )
         ww_thread.start()
 
     # Start queue consumer for manual and WW triggers
@@ -372,6 +441,8 @@ async def lifespan(app: FastAPI):
 
     # Cleanup on shutdown
     logger.info("Shutting down... cleaning up resources.")
+    shutdown_event.set()
+    mic_free_event.set()
     active_provider = getattr(app.state, "active_conversation_provider", None)
     if active_provider is not None:
         await active_provider.stop()
@@ -380,6 +451,8 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*tuple(storage_tasks), return_exceptions=True)
     queue_task.cancel()
     await asyncio.gather(queue_task, return_exceptions=True)
+    if ww_thread is not None and ww_thread.is_alive():
+        ww_thread.join(timeout=1.0)
     await manager.close_all()
 
 
@@ -557,6 +630,12 @@ async def emit_provider_event(event: dict[str, Any]):
         await notify_amplitude(float(event.get("value", 0.0)), str(event.get("source", "mic")))
     elif event_type == "metric":
         tracker.mark_event(str(event.get("event", "")), float(event.get("timestamp", time.time())))
+    elif event_type == "latency":
+        merged = dict(tracker.metrics)
+        extra = event.get("metrics")
+        if isinstance(extra, dict):
+            merged.update(extra)
+        await manager.broadcast({"type": "latency", "metrics": merged})
     else:
         await manager.broadcast(event)
 
@@ -586,47 +665,90 @@ def emit_amplitude_threadsafe(loop: asyncio.AbstractEventLoop, val: float, sourc
 
 # --- ML Pipeline Implementation ---
 
-def wake_word_listener(loop: asyncio.AbstractEventLoop, trigger_queue: asyncio.Queue, mic_free_event: threading.Event):
+def wake_word_listener(
+    loop: asyncio.AbstractEventLoop,
+    trigger_queue: asyncio.Queue,
+    mic_free_event: threading.Event,
+    stop_event: Optional[threading.Event] = None,
+):
     """Continuous background listener for OpenWakeWord and followup speech detection."""
     global session_active
+    active_stop = stop_event or shutdown_event
+    pa = None
     try:
         model_path = os.path.join(BASE_DIR, "models", "hey_jarvis_v0.1.onnx")
         if not os.path.exists(model_path):
+            logger.warning("Wake word model not found at %s", model_path)
+            return
+        if pyaudio is None:
+            logger.warning("PyAudio unavailable; wake word listener disabled.")
             return
         from openwakeword.model import Model
         oww = Model(wakeword_model_paths=[model_path])
         pa = pyaudio.PyAudio()
-        
-        while True:
-            mic_free_event.wait()
+        input_device = env_optional_int("JARVIS_AUDIO_INPUT_DEVICE")
+        wake_threshold = env_float("JARVIS_WAKE_WORD_THRESHOLD", 0.5, 0.1, 0.99)
+
+        while not active_stop.is_set():
+            if not mic_free_event.wait(timeout=0.25):
+                continue
+            if active_stop.is_set():
+                break
+            stream = None
             try:
-                stream = pa.open(rate=16000, channels=1, format=pyaudio.paInt16, input=True, frames_per_buffer=1280)
-                while mic_free_event.is_set():
+                open_kwargs: dict[str, Any] = {
+                    "rate": 16000,
+                    "channels": 1,
+                    "format": pyaudio.paInt16,
+                    "input": True,
+                    "frames_per_buffer": 1280,
+                }
+                if input_device is not None:
+                    open_kwargs["input_device_index"] = input_device
+                stream = pa.open(**open_kwargs)
+                while mic_free_event.is_set() and not active_stop.is_set():
                     pcm_bytes = stream.read(1280, exception_on_overflow=False)
                     pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
                     scores = oww.predict(pcm)
                     amp = calculate_rms_amplitude(pcm_bytes)
-                    
+
+                    triggered = False
                     if session_active and amp > 0.15:
                         logger.info("Followup speech energy detected!")
-                        asyncio.run_coroutine_threadsafe(
-                            trigger_queue.put({"kind": "wake", "detected_at": time.time()}),
-                            loop,
-                        )
-                        break
-                    elif max(scores.values()) > 0.5:
+                        triggered = True
+                    elif scores and max(scores.values()) > wake_threshold:
                         logger.info("Wake word detected!")
+                        triggered = True
+
+                    if triggered:
+                        # Claim the microphone immediately so we cannot race back in before pipeline_lock.
+                        mic_free_event.clear()
+                        if hasattr(oww, "reset"):
+                            oww.reset()
                         asyncio.run_coroutine_threadsafe(
                             trigger_queue.put({"kind": "wake", "detected_at": time.time()}),
                             loop,
                         )
                         break
-                stream.stop_stream()
-                stream.close()
-            except Exception:
-                time.sleep(0.5)
+            except Exception as exc:
+                logger.debug("Wake word audio loop retrying: %s", exc)
+                if active_stop.wait(timeout=0.5):
+                    break
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
     except Exception as e:
         logger.debug(f"Wake word listener inactive: {e}")
+    finally:
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
 
 
 def record_audio(duration_seconds=5, rate=16000, loop=None) -> bytes:
@@ -639,8 +761,17 @@ def record_audio(duration_seconds=5, rate=16000, loop=None) -> bytes:
         frame_duration_ms = 30
         chunk_size = int(rate * frame_duration_ms / 1000) # 480
         
-        stream = pa.open(format=pyaudio.paInt16, channels=1, rate=rate,
-                         input=True, frames_per_buffer=chunk_size)
+        open_kwargs: dict[str, Any] = {
+            "format": pyaudio.paInt16,
+            "channels": 1,
+            "rate": rate,
+            "input": True,
+            "frames_per_buffer": chunk_size,
+        }
+        input_device = env_optional_int("JARVIS_AUDIO_INPUT_DEVICE")
+        if input_device is not None:
+            open_kwargs["input_device_index"] = input_device
+        stream = pa.open(**open_kwargs)
         frames = []
         silence_frames = 0
         max_silence_frames = int(SPEECH_END_SILENCE_MS / frame_duration_ms)
@@ -783,8 +914,17 @@ def _mic_barge_in_monitor(stop_event: threading.Event, threshold: float = 0.65):
     """Background listener during TTS playback for acoustic barge-in detection."""
     try:
         pa = pyaudio.PyAudio()
-        stream = pa.open(format=pyaudio.paInt16, channels=1, rate=16000,
-                         input=True, frames_per_buffer=1024)
+        open_kwargs: dict[str, Any] = {
+            "format": pyaudio.paInt16,
+            "channels": 1,
+            "rate": 16000,
+            "input": True,
+            "frames_per_buffer": 1024,
+        }
+        input_device = env_optional_int("JARVIS_AUDIO_INPUT_DEVICE")
+        if input_device is not None:
+            open_kwargs["input_device_index"] = input_device
+        stream = pa.open(**open_kwargs)
         while not stop_event.is_set() and not barge_in_event.is_set():
             data = stream.read(1024, exception_on_overflow=False)
             if not data:
@@ -917,17 +1057,36 @@ async def queue_consumer(app: FastAPI):
                 barge_in_event.clear()
                 if isinstance(trigger, dict) and trigger.get("detected_at") is not None:
                     tracker.mark_event("wake", float(trigger["detected_at"]))
-                await run_pipeline_cycle(app)
+                try:
+                    await run_pipeline_cycle(app)
+                finally:
+                    mic_free_event.set()
             trigger_queue.task_done()
         except Exception as e:
             logger.error(f"Error in queue_consumer: {e}")
             await asyncio.sleep(0.1)
 
 
+async def _notify_cloud_unavailable(reason: str, message: str) -> None:
+    """Surface a clean cloud-only outage on low-RAM devices without loading local ML models."""
+    await manager.broadcast({
+        "type": "provider",
+        "provider": "gemini-live",
+        "status": "unavailable",
+        "reason": reason,
+    })
+    await notify_status("Error")
+    await notify_state("error")
+    await notify_transcript("assistant", message, is_final=True)
+    await notify_state("sleeping")
+    await notify_status("Idle")
+
+
 async def run_pipeline_cycle(app: FastAPI):
-    """Select the configured provider and preserve local automatic fallback."""
+    """Select the configured provider and preserve optional local automatic fallback."""
     global gemini_retry_after
     settings = getattr(app.state, "gemini_settings", GeminiSettings.from_env())
+    local_fallback_enabled = getattr(app.state, "local_fallback_enabled", is_local_fallback_enabled())
 
     if settings.available and time.monotonic() >= gemini_retry_after:
         await local_audio_output.close()
@@ -935,6 +1094,12 @@ async def run_pipeline_cycle(app: FastAPI):
         if fallback_error is None:
             return
         gemini_retry_after = time.monotonic() + settings.fallback_cooldown_seconds
+        if not local_fallback_enabled:
+            await _notify_cloud_unavailable(
+                fallback_error.reason,
+                "Cloud voice is temporarily unavailable.",
+            )
+            return
         await manager.broadcast({
             "type": "provider",
             "provider": "local",
@@ -954,6 +1119,14 @@ async def run_pipeline_cycle(app: FastAPI):
     if settings.requested:
         reason = "configuration" if not settings.api_key else "network"
         status_text = "unavailable" if not settings.api_key else "fallback"
+        if not local_fallback_enabled:
+            message = (
+                "Gemini API key is not configured."
+                if not settings.api_key
+                else "Cloud voice is cooling down. Please try again shortly."
+            )
+            await _notify_cloud_unavailable(reason, message)
+            return
         await manager.broadcast({
             "type": "provider",
             "provider": "local",
@@ -987,7 +1160,11 @@ async def run_gemini_conversation(
         emit=emit_provider_event,
         knowledge_search=search_memory,
         history=conversation_history,
-        audio=PyAudioDuplex(pyaudio),
+        audio=PyAudioDuplex(
+            pyaudio,
+            input_device_index=env_optional_int("JARVIS_AUDIO_INPUT_DEVICE"),
+            output_device_index=env_optional_int("JARVIS_AUDIO_OUTPUT_DEVICE"),
+        ),
         sign_off=is_sign_off_phrase,
     )
     app.state.active_conversation_provider = provider
@@ -1138,15 +1315,18 @@ async def run_local_pipeline_cycle(
             stream_task = asyncio.create_task(stream_tokens_task())
 
             # Stage 4: Speaking & Incremental Edge-TTS Synthesis
-            await notify_status("Speaking...")
-            await notify_state("speaking")
             stop_mic_monitor = threading.Event()
             mic_thread = None
+            speaking_started = False
             try:
                 while True:
                     item = await segment_queue.get()
                     if item is None:
                         break
+                    if not speaking_started:
+                        speaking_started = True
+                        await notify_status("Speaking...")
+                        await notify_state("speaking")
                     if mic_thread is None:
                         mic_thread = threading.Thread(
                             target=_mic_barge_in_monitor,
@@ -1162,13 +1342,15 @@ async def run_local_pipeline_cycle(
                     )
                     if not success:
                         logger.info("Synthesis / playback interrupted (barge-in or error).")
+                        if not stream_task.done():
+                            stream_task.cancel()
                         break
             finally:
                 stop_mic_monitor.set()
                 if mic_thread is not None and mic_thread.is_alive():
                     mic_thread.join(timeout=0.2)
 
-            await stream_task
+            await asyncio.gather(stream_task, return_exceptions=True)
 
             if barge_in_event.is_set():
                 tracker.complete_cycle(outcome="interrupted")
@@ -1234,13 +1416,17 @@ _default_execute_blocking_ai_pipeline = execute_blocking_ai_pipeline
 async def get_health():
     settings = getattr(app.state, "gemini_settings", GeminiSettings.from_env())
     active_provider = getattr(app.state, "active_conversation_provider", None)
+    local_fallback_enabled = getattr(app.state, "local_fallback_enabled", is_local_fallback_enabled())
+    configured_provider = "gemini-live" if settings.available else "local"
     return {
         "status": "ok",
         "active_connections": len(manager.active_connections),
         "pipeline_busy": pipeline_lock.locked(),
         "audio_available": pyaudio is not None,
-        "conversation_provider": getattr(active_provider, "name", "local"),
+        "conversation_provider": getattr(active_provider, "name", configured_provider),
         "gemini_configured": settings.available,
+        "local_fallback_enabled": local_fallback_enabled,
+        "wake_word_enabled": getattr(app.state, "wake_word_enabled", False),
         "ollama_available": getattr(app.state, "llm_client", None) is not None,
         "mirror_connected": manager.has_role("mirror"),
         "phone_connected": manager.has_role("phone"),
@@ -1296,7 +1482,9 @@ async def websocket_endpoint(websocket: WebSocket):
                             })
                         else:
                             await websocket.send_json({"type": "error", "code": "unsupported_client_event"})
-                    elif action not in (None, "ping"):
+                    elif action == "ping":
+                        await websocket.send_json({"type": "pong", "timestamp": time.time()})
+                    elif action is not None:
                         await websocket.send_json({"type": "error", "code": "unsupported_action"})
             except json.JSONDecodeError:
                 logger.warning("Received invalid JSON payload over WebSocket")
@@ -1331,12 +1519,12 @@ async def trigger_pipeline(response: Response):
 # ── Knowledge Graph API ──
 
 @app.get("/api/knowledge/graph")
-async def get_knowledge_graph():
-    return kg.get_graph_data()
+async def get_knowledge_graph(limit: int = Query(default=500, ge=1, le=2000)):
+    return await asyncio.to_thread(kg.get_graph_data, limit)
 
 @app.get("/api/knowledge/stats")
 async def get_knowledge_stats():
-    return kg.get_stats()
+    return await asyncio.to_thread(kg.get_stats)
 
 @app.get("/api/knowledge/search")
 async def search_knowledge(
@@ -1345,11 +1533,11 @@ async def search_knowledge(
 ):
     if not q.strip():
         return []
-    return kg.search_nodes(q, limit=limit)
+    return await asyncio.to_thread(kg.search_nodes, q, limit)
 
 @app.get("/api/knowledge/nodes/{node_id}")
 async def get_knowledge_node(node_id: int):
-    node = kg.get_node(node_id)
+    node = await asyncio.to_thread(kg.get_node, node_id)
     if not node:
         return Response(status_code=404, content=json.dumps({"error": "Node not found"}),
                         media_type="application/json")
@@ -1357,18 +1545,18 @@ async def get_knowledge_node(node_id: int):
 
 @app.post("/api/knowledge/notes")
 async def create_knowledge_note(note: KnowledgeNoteRequest):
-    node_id = kg.add_note(note.title.strip(), note.content.strip(), note.tags)
+    node_id = await asyncio.to_thread(kg.add_note, note.title.strip(), note.content.strip(), note.tags)
     await manager.broadcast({"type": "knowledge_update", "node_id": node_id})
     return {"status": "created", "node_id": node_id}
 
 @app.post("/api/knowledge/link")
 async def link_knowledge_nodes(link: KnowledgeLinkRequest):
-    kg.link_nodes(link.node_a, link.node_b, link.relation.strip())
+    await asyncio.to_thread(kg.link_nodes, link.node_a, link.node_b, link.relation.strip())
     return {"status": "linked", "node_a": link.node_a, "node_b": link.node_b, "relation": link.relation.strip()}
 
 @app.delete("/api/knowledge/nodes/{node_id}")
 async def delete_knowledge_node(node_id: int):
-    deleted = kg.delete_node(node_id)
+    deleted = await asyncio.to_thread(kg.delete_node, node_id)
     if not deleted:
         return Response(status_code=404, content=json.dumps({"error": "Node not found"}),
                         media_type="application/json")
@@ -1382,7 +1570,8 @@ async def get_rag_context(
 ):
     if not q.strip():
         return {"context": ""}
-    return {"context": kg.get_relevant_context(q, max_tokens)}
+    context = await asyncio.to_thread(kg.get_relevant_context, q, max_tokens)
+    return {"context": context}
 
 
 # ── Pipeline Tracker API ──
@@ -1405,6 +1594,20 @@ def _optional_float_env(name: str) -> Optional[float]:
         return None
 
 
+def _cached_fetch(cache_key: str, fetcher) -> Any:
+    """Cache slow upstream mirror feeds in memory to avoid redundant Pi/LAN traffic."""
+    ttl = env_int("JARVIS_BOOTSTRAP_CACHE_SECONDS", BOOTSTRAP_CACHE_SECONDS, 0, 3600)
+    now_mono = time.monotonic()
+    if ttl > 0:
+        cached = _bootstrap_cache.get(cache_key)
+        if cached is not None and cached[0] > now_mono:
+            return cached[1]
+    value = fetcher()
+    if ttl > 0:
+        _bootstrap_cache[cache_key] = (now_mono + ttl, value)
+    return value
+
+
 def _fetch_configured_text(url: str) -> str:
     """Fetch only operator-configured content URLs with strict size and time bounds."""
     if not url or not url.lower().startswith(("https://", "http://")):
@@ -1417,26 +1620,97 @@ def _fetch_configured_text(url: str) -> str:
         return ""
 
 
+def _fetch_weather(latitude: Optional[float], longitude: Optional[float]) -> Optional[dict[str, Any]]:
+    """Proxy current Open-Meteo weather through the backend with TTL caching."""
+    if latitude is None or longitude is None:
+        return None
+    query = urlencode({
+        "latitude": f"{latitude:.4f}",
+        "longitude": f"{longitude:.4f}",
+        "current": "temperature_2m,weather_code",
+        "timezone": "auto",
+    })
+    url = f"https://api.open-meteo.com/v1/forecast?{query}"
+    raw = _fetch_configured_text(url)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+        current = payload.get("current") or {}
+        temperature = float(current["temperature_2m"])
+        weather_code = int(current["weather_code"])
+        return {"temperature": round(temperature), "weatherCode": weather_code}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
 def _rss_items(xml_text: str, limit: int = 8) -> list[dict[str, str]]:
     if not xml_text:
         return []
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    except Exception:
         return []
-    source = root.findtext("./channel/title", default="NEWS")
+    source = (root.findtext("./channel/title") or "").strip()
     items = []
     for item in root.findall(".//item")[:limit]:
         title = (item.findtext("title") or "").strip()
         if title:
-            items.append({"title": title[:300], "source": source[:80]})
+            items.append({"title": title[:300], "source": (source or "NEWS")[:80]})
+    if items:
+        return items
+
+    # Atom feed fallback (<feed><entry><title>...</title></entry></feed>)
+    atom_source = "NEWS"
+    for child in root:
+        if _strip_ns(child.tag) == "title" and (child.text or "").strip():
+            atom_source = child.text.strip()[:80]
+            break
+    for entry in root.iter():
+        if _strip_ns(entry.tag) != "entry":
+            continue
+        for child in entry:
+            if _strip_ns(child.tag) == "title" and (child.text or "").strip():
+                items.append({"title": child.text.strip()[:300], "source": atom_source})
+                break
+        if len(items) >= limit:
+            break
     return items
 
 
-def _ics_items(ics_text: str, limit: int = 8) -> list[dict[str, str]]:
+def _parse_ics_datetime(raw: str) -> tuple[Optional[datetime], bool]:
+    """Parse an ICS DTSTART/DTEND string into a UTC-aware datetime and all-day flag."""
+    cleaned = raw.strip()
+    if re.fullmatch(r"\d{8}", cleaned):
+        try:
+            dt = datetime.strptime(cleaned, "%Y%m%d").replace(tzinfo=timezone.utc)
+            return dt, True
+        except ValueError:
+            return None, True
+    match = re.match(r"^(\d{8}T\d{6})(Z)?$", cleaned)
+    if match:
+        try:
+            dt = datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+            return dt, False
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def _ics_items(
+    ics_text: str,
+    limit: int = 8,
+    *,
+    now: Optional[datetime] = None,
+) -> list[dict[str, str]]:
     if not ics_text:
         return []
     unfolded = re.sub(r"\r?\n[ \t]", "", ics_text)
+    cutoff_utc = now.astimezone(timezone.utc) if now is not None else None
     items = []
     for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, flags=re.DOTALL):
         fields: dict[str, str] = {}
@@ -1449,10 +1723,31 @@ def _ics_items(ics_text: str, limit: int = 8) -> list[dict[str, str]]:
         raw_start = fields.get("DTSTART", "")
         if not title or not raw_start:
             continue
-        when = raw_start[9:13] if "T" in raw_start and len(raw_start) >= 13 else "ALL DAY"
-        if when != "ALL DAY":
-            when = f"{when[:2]}:{when[2:]}"
-        items.append({"title": title[:300], "when": when, "location": fields.get("LOCATION", "")[:200], "sort": raw_start})
+
+        start_dt, is_all_day = _parse_ics_datetime(raw_start)
+        end_dt, _ = _parse_ics_datetime(fields.get("DTEND", "")) if fields.get("DTEND") else (None, is_all_day)
+        if cutoff_utc is not None and start_dt is not None:
+            if is_all_day:
+                effective_end_date = (end_dt or start_dt).date()
+                if effective_end_date < cutoff_utc.date() or (
+                    end_dt is not None and effective_end_date == cutoff_utc.date() and start_dt.date() < cutoff_utc.date()
+                ):
+                    continue
+            else:
+                effective_end = end_dt or start_dt
+                if effective_end < cutoff_utc:
+                    continue
+
+        if is_all_day or "T" not in raw_start or len(raw_start) < 13:
+            when = "ALL DAY"
+        else:
+            when = f"{raw_start[9:11]}:{raw_start[11:13]}"
+        items.append({
+            "title": title[:300],
+            "when": when,
+            "location": fields.get("LOCATION", "")[:200],
+            "sort": raw_start,
+        })
     items.sort(key=lambda item: item["sort"])
     return [{key: value for key, value in item.items() if key != "sort"} for item in items[:limit]]
 
@@ -1461,21 +1756,26 @@ def _ics_items(ics_text: str, limit: int = 8) -> list[dict[str, str]]:
 async def get_mirror_bootstrap():
     news_url = os.environ.get("JARVIS_NEWS_FEED_URL", "").strip()
     calendar_url = os.environ.get("JARVIS_CALENDAR_URL", "").strip()
-    news_text, calendar_text = await asyncio.gather(
-        asyncio.to_thread(_fetch_configured_text, news_url),
-        asyncio.to_thread(_fetch_configured_text, calendar_url),
+    latitude = _optional_float_env("JARVIS_WEATHER_LATITUDE")
+    longitude = _optional_float_env("JARVIS_WEATHER_LONGITUDE")
+    news_text, calendar_text, weather = await asyncio.gather(
+        asyncio.to_thread(_cached_fetch, f"news:{news_url}", lambda: _fetch_configured_text(news_url)),
+        asyncio.to_thread(_cached_fetch, f"cal:{calendar_url}", lambda: _fetch_configured_text(calendar_url)),
+        asyncio.to_thread(_cached_fetch, f"weather:{latitude}:{longitude}", lambda: _fetch_weather(latitude, longitude)),
     )
+    now_utc = datetime.now(timezone.utc)
     return {
         "config": {
             "locale": os.environ.get("JARVIS_MIRROR_LOCALE", "en-GB"),
             "location": os.environ.get("JARVIS_LOCATION_NAME", ""),
-            "latitude": _optional_float_env("JARVIS_WEATHER_LATITUDE"),
-            "longitude": _optional_float_env("JARVIS_WEATHER_LONGITUDE"),
+            "latitude": latitude,
+            "longitude": longitude,
             "nightStartHour": env_int("JARVIS_NIGHT_START_HOUR", 23, 0, 23),
             "nightEndHour": env_int("JARVIS_NIGHT_END_HOUR", 6, 0, 23),
         },
+        "weather": weather,
         "news": _rss_items(news_text),
-        "calendar": _ics_items(calendar_text),
+        "calendar": _ics_items(calendar_text, now=now_utc),
     }
 
 

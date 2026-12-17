@@ -2,13 +2,20 @@
 
 Jarvis Smart Mirror is a standalone conversational display system. It is not a MagicMirror fork and has no MagicMirror runtime dependency.
 
-The system has three synchronized devices:
+The system supports two deployment modes:
 
-- **MSI laptop:** authoritative FastAPI backend, local wake word, microphone and speaker, Gemini Live or Whisper/Ollama/Edge-TTS fallback, knowledge graph, and all HTTP/WebSocket services.
+### Mode A — Raspberry Pi 5 (1 GB RAM) All-in-One (Recommended, no laptop required)
+
+- **Raspberry Pi 5 (1 GB):** runs the lean FastAPI backend, local OpenWakeWord (`hey_jarvis_v0.1.onnx`), USB microphone & speaker, SQLite knowledge graph, and Chromium kiosk (`/mirror`) in cloud-only mode (`JARVIS_ENABLE_LOCAL_FALLBACK=0`). **Gemini Live** handles all STT, LLM, and TTS in the cloud—no Whisper or Ollama is loaded on the Pi.
+- **Phone (optional):** opens `http://<PI-IP>:8000/face` over your home Wi-Fi for the synchronized robot face.
+
+### Mode B — Host PC / MSI + Thin Raspberry Pi Kiosk
+
+- **Host PC / MSI laptop:** authoritative FastAPI backend, local wake word, microphone and speaker, Gemini Live or Whisper/Ollama/Edge-TTS fallback, knowledge graph, and all HTTP/WebSocket services.
 - **Raspberry Pi:** thin Chromium kiosk rendering the standalone `/mirror` web application.
 - **Phone:** thin Chromium/Safari client rendering the expressive `/face` robot display.
 
-The Pi and phone perform no AI inference and contain no API credentials.
+In both modes, client browsers perform no AI inference and contain no API credentials.
 
 ## Features
 
@@ -50,25 +57,39 @@ Open these routes after startup:
 
 The committed [.env.sample](.env.sample) contains no credentials. Keep `.env` private.
 
-## Raspberry Pi kiosk
+## Raspberry Pi 5 (1 GB) All-in-One Setup (No MSI Required)
 
-Install Chromium, then run the kiosk installer from a clone of this repository:
+Install system dependencies (Chromium, PortAudio, and recommended `zram-tools` for 1 GB RAM headroom), then run the all-in-one installer:
 
 ```bash
-export JARVIS_MIRROR_URL=http://<MSI-IP>:8000/mirror
+sudo apt update && sudo apt install -y chromium python3-venv portaudio19-dev libasound2-dev zram-tools
+chmod +x deploy/pi/install-pi.sh start_jarvis.sh
+./deploy/pi/install-pi.sh
+nano .env   # set GEMINI_API_KEY=<your-key>
+systemctl --user restart jarvis-backend
+```
+
+This installs only the lean dependencies in [backend/requirements-pi.txt](backend/requirements-pi.txt) (skipping `faster-whisper` and `ollama`), sets `JARVIS_ENABLE_LOCAL_FALLBACK=0`, and enables both `jarvis-backend.service` (capped at 450 MB RAM) and `jarvis-mirror-kiosk.service` with low-memory Chromium flags. Set `JARVIS_MIRROR_LITE=1` before running `install-pi.sh` to disable glass blur (`?lite=1`) if you want extra compositor headroom.
+
+Useful commands on the Pi:
+
+```bash
+systemctl --user status jarvis-backend jarvis-mirror-kiosk
+systemctl --user restart jarvis-backend jarvis-mirror-kiosk
+journalctl --user -u jarvis-backend -f
+```
+
+## Thin Raspberry Pi kiosk (remote MSI/PC backend)
+
+If you prefer running the backend on a separate PC/MSI, install Chromium and run the kiosk-only installer:
+
+```bash
+export JARVIS_MIRROR_URL=http://<HOST-IP>:8000/mirror
 chmod +x deploy/pi/install-kiosk.sh
 ./deploy/pi/install-kiosk.sh
 ```
 
-The installer creates a user-level `jarvis-mirror-kiosk.service`. The Pi only opens the MSI-hosted frontend, so UI updates arrive after restarting or refreshing Chromium; no duplicate application server is installed on the Pi.
-
-Useful commands:
-
-```bash
-systemctl --user status jarvis-mirror-kiosk
-systemctl --user restart jarvis-mirror-kiosk
-journalctl --user -u jarvis-mirror-kiosk -f
-```
+The installer creates a user-level `jarvis-mirror-kiosk.service`. The Pi only opens the remote frontend, so UI updates arrive after restarting or refreshing Chromium.
 
 ## Phone face
 
