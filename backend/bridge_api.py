@@ -57,6 +57,7 @@ from jarvis_tools import (
     collect_system_status,
     generate_earcon_pcm,
 )
+from remote_audio import MAX_AUDIO_FRAME_BYTES, RemoteAudioHub, RemoteWebSocketAudioDuplex
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("JarvisBridgeAPI")
@@ -110,6 +111,12 @@ def is_local_fallback_enabled() -> bool:
 def is_wake_word_enabled() -> bool:
     """Allow disabling local wake word independently of Whisper/Ollama."""
     return env_bool("JARVIS_ENABLE_WAKE_WORD", True)
+
+
+def get_audio_source() -> str:
+    """Audio I/O mode: 'auto' (remote phone if connected, else local PyAudio), 'remote', or 'local'."""
+    raw = os.environ.get("JARVIS_AUDIO_SOURCE", "auto").strip().lower()
+    return raw if raw in ("auto", "remote", "local") else "auto"
 
 
 MAX_WS_MESSAGE_BYTES = env_int("JARVIS_MAX_WS_MESSAGE_BYTES", 16384, 1024, 1048576)
@@ -448,15 +455,19 @@ async def lifespan(app: FastAPI):
         pass
 
     ww_thread = None
+    remote_ww_task = None
+    audio_source = get_audio_source()
     if start_wake_word:
-        # Start Wake Word Listener Thread in background if enabled
         loop = asyncio.get_running_loop()
-        ww_thread = threading.Thread(
-            target=wake_word_listener,
-            args=(loop, trigger_queue, mic_free_event, shutdown_event),
-            daemon=True,
-        )
-        ww_thread.start()
+        if audio_source in ("auto", "local"):
+            ww_thread = threading.Thread(
+                target=wake_word_listener,
+                args=(loop, trigger_queue, mic_free_event, shutdown_event),
+                daemon=True,
+            )
+            ww_thread.start()
+        if audio_source in ("auto", "remote"):
+            remote_ww_task = asyncio.create_task(remote_wake_word_consumer())
 
     # Start queue consumer for manual and WW triggers
     queue_task = asyncio.create_task(queue_consumer(app))
@@ -474,6 +485,9 @@ async def lifespan(app: FastAPI):
     await local_audio_output.close()
     if storage_tasks:
         await asyncio.gather(*tuple(storage_tasks), return_exceptions=True)
+    if remote_ww_task is not None:
+        remote_ww_task.cancel()
+        await asyncio.gather(remote_ww_task, return_exceptions=True)
     queue_task.cancel()
     await asyncio.gather(queue_task, return_exceptions=True)
     if ww_thread is not None and ww_thread.is_alive():
@@ -548,11 +562,17 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+remote_audio = RemoteAudioHub()
 
 
 async def play_earcon(kind: str) -> None:
-    """Play a brief harmonic Jarvis earcon through the local speaker when enabled."""
+    """Play a brief harmonic Jarvis earcon via Android remote speaker or local PyAudio."""
     if os.environ.get("SKIP_MODEL_LOADING") == "1" or not env_bool("JARVIS_ENABLE_EARCONS", True):
+        return
+    if remote_audio.is_connected and get_audio_source() != "local":
+        pcm = generate_earcon_pcm(kind, rate=24000)
+        if pcm:
+            await remote_audio.send_output_pcm(pcm)
         return
     if pyaudio is None:
         return
@@ -746,6 +766,80 @@ def should_run_wake_inference(
     if now_mono - last_voice_mono <= hangover_seconds:
         return True, last_voice_mono
     return False, last_voice_mono
+
+
+async def remote_wake_word_consumer() -> None:
+    """Run local OpenWakeWord on 16 kHz PCM streamed from the companion Android phone."""
+    model_path = os.path.join(BASE_DIR, "models", "hey_jarvis_v0.1.onnx")
+    if not os.path.exists(model_path):
+        return
+    oww = None
+    pcm_buffer = bytearray()
+    frame_bytes = 1280 * 2  # 80 ms @ 16 kHz 16-bit mono
+    wake_threshold = env_float("JARVIS_WAKE_WORD_THRESHOLD", 0.5, 0.1, 0.99)
+    silence_gate = env_float("JARVIS_WAKE_SILENCE_GATE", 0.02, 0.0, 0.5)
+    hangover_seconds = env_float("JARVIS_WAKE_HANGOVER_SECONDS", 1.6, 0.2, 5.0)
+    last_voice_mono = time.monotonic()
+
+    try:
+        while not shutdown_event.is_set():
+            chunk = await remote_audio.read_wake_pcm(timeout=0.25)
+            if not chunk or mic_muted or pipeline_lock.locked():
+                if not chunk and len(pcm_buffer) > frame_bytes * 4:
+                    pcm_buffer.clear()
+                continue
+            if oww is None:
+                try:
+                    from openwakeword.model import Model
+                    try:
+                        oww = Model(wakeword_model_paths=[model_path], inference_framework="onnx")
+                    except TypeError:
+                        oww = Model(wakeword_model_paths=[model_path])
+                    logger.info("Remote phone wake-word engine initialized.")
+                except Exception as exc:
+                    logger.warning("OpenWakeWord unavailable for remote phone audio: %s", exc)
+                    return
+
+            pcm_buffer.extend(chunk)
+            while len(pcm_buffer) >= frame_bytes:
+                frame = bytes(pcm_buffer[:frame_bytes])
+                del pcm_buffer[:frame_bytes]
+                amp = calculate_rms_amplitude(frame)
+                run_model, last_voice_mono = should_run_wake_inference(
+                    amp,
+                    time.monotonic(),
+                    last_voice_mono,
+                    silence_gate=silence_gate,
+                    hangover_seconds=hangover_seconds,
+                )
+                if not run_model:
+                    continue
+                pcm = np.frombuffer(frame, dtype=np.int16)
+                scores = await asyncio.to_thread(oww.predict, pcm)
+                if scores and max(scores.values()) > wake_threshold:
+                    logger.info("Wake word detected from Android phone microphone!")
+                    if hasattr(oww, "reset"):
+                        oww.reset()
+                    pcm_buffer.clear()
+                    await trigger_queue.put({"kind": "wake", "detected_at": time.time()})
+                    break
+    except asyncio.CancelledError:
+        return
+
+
+def _fetch_camera_snapshot(url: str) -> bytes | None:
+    """Fetch a single bounded JPEG snapshot from an operator-configured Android IP Webcam URL."""
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    request = Request(url, headers={"User-Agent": "JarvisSmartMirror/1.0"})
+    try:
+        with urlopen(request, timeout=3) as response:
+            data = response.read(524_289)
+            if not data or len(data) > 524_288:
+                return None
+            return data
+    except OSError:
+        return None
 
 
 def wake_word_listener(
@@ -1273,6 +1367,13 @@ async def run_gemini_conversation(
             active_timers=timer_manager.active_count,
         )
 
+    camera_url = os.environ.get("JARVIS_CAMERA_SNAPSHOT_URL", "").strip()
+
+    async def capture_camera() -> bytes | None:
+        if not camera_url:
+            return None
+        return await asyncio.to_thread(_fetch_camera_snapshot, camera_url)
+
     dispatcher = JarvisToolDispatcher(
         search_memory=search_memory,
         save_memory=save_memory,
@@ -1281,6 +1382,19 @@ async def run_gemini_conversation(
         get_system_status=current_system_status,
         broadcast=manager.broadcast,
         play_earcon=play_earcon,
+        capture_camera=capture_camera if camera_url else None,
+    )
+
+    audio_source = get_audio_source()
+    use_remote_audio = audio_source == "remote" or (audio_source == "auto" and remote_audio.is_connected)
+    audio_duplex: Any = (
+        RemoteWebSocketAudioDuplex(remote_audio)
+        if use_remote_audio
+        else PyAudioDuplex(
+            pyaudio,
+            input_device_index=env_optional_int("JARVIS_AUDIO_INPUT_DEVICE"),
+            output_device_index=env_optional_int("JARVIS_AUDIO_OUTPUT_DEVICE"),
+        )
     )
 
     local_fallback_enabled = getattr(app.state, "local_fallback_enabled", is_local_fallback_enabled())
@@ -1289,12 +1403,9 @@ async def run_gemini_conversation(
         emit=emit_provider_event,
         knowledge_search=search_memory,
         tool_executor=dispatcher.execute,
+        include_camera_tool=bool(camera_url),
         history=conversation_history,
-        audio=PyAudioDuplex(
-            pyaudio,
-            input_device_index=env_optional_int("JARVIS_AUDIO_INPUT_DEVICE"),
-            output_device_index=env_optional_int("JARVIS_AUDIO_OUTPUT_DEVICE"),
-        ),
+        audio=audio_duplex,
         sign_off=is_sign_off_phrase,
         buffer_pcm=local_fallback_enabled,
     )
@@ -1556,7 +1667,10 @@ async def get_health():
         "status": "ok",
         "active_connections": len(manager.active_connections),
         "pipeline_busy": pipeline_lock.locked(),
-        "audio_available": pyaudio is not None,
+        "audio_available": (pyaudio is not None) or remote_audio.is_connected,
+        "remote_audio_connected": remote_audio.is_connected,
+        "audio_source": get_audio_source(),
+        "camera_configured": bool(os.environ.get("JARVIS_CAMERA_SNAPSHOT_URL", "").strip()),
         "conversation_provider": getattr(active_provider, "name", configured_provider),
         "gemini_configured": settings.available,
         "local_fallback_enabled": local_fallback_enabled,
@@ -1662,6 +1776,47 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"Unexpected WebSocket error: {e}")
     finally:
         await manager.disconnect(websocket)
+
+
+@app.websocket("/ws/audio")
+async def websocket_audio_endpoint(websocket: WebSocket):
+    """Binary PCM audio bridge for companion Android phone mic (16kHz in) and 3.5mm speaker (24kHz out)."""
+    await remote_audio.attach(websocket)
+    try:
+        while True:
+            message = await websocket.receive()
+            msg_type = message.get("type")
+            if msg_type == "websocket.disconnect":
+                break
+            pcm_bytes = message.get("bytes")
+            if pcm_bytes is not None:
+                if len(pcm_bytes) > MAX_AUDIO_FRAME_BYTES:
+                    await websocket.close(code=1009)
+                    break
+                remote_audio.push_input_pcm(pcm_bytes)
+                continue
+            text_data = message.get("text")
+            if text_data is not None:
+                if len(text_data.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                    await websocket.close(code=1009)
+                    break
+                try:
+                    payload = json.loads(text_data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict):
+                    action = payload.get("action")
+                    if action == "ping":
+                        await websocket.send_text(json.dumps({"type": "pong", "timestamp": time.time()}))
+                    elif action == "trigger" and not mic_muted and not pipeline_lock.locked():
+                        barge_in_event.clear()
+                        await trigger_queue.put({"kind": "wake", "detected_at": time.time()})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.debug("Remote audio WebSocket closed: %s", exc)
+    finally:
+        await remote_audio.detach(websocket)
 
 
 @app.post("/trigger")

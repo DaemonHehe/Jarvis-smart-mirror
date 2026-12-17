@@ -96,6 +96,21 @@ chmod +x deploy/pi/install-kiosk.sh
 
 The installer creates a user-level `jarvis-mirror-kiosk.service`. The Pi only opens the remote frontend, so UI updates arrive after restarting or refreshing Chromium.
 
+## Using an Old Android Phone as Mic, 3.5mm Speaker & Camera with Pi 5
+
+Because the Raspberry Pi 5 has no built-in 3.5mm audio jack, you can use an old Android phone connected over USB as Jarvis's microphone, 3.5mm speaker output, robot face, and optional camera:
+
+```bash
+sudo apt install -y android-tools-adb
+chmod +x deploy/pi/connect-android.sh
+./deploy/pi/connect-android.sh
+```
+
+1. Plug your 3.5mm speaker into the Android phone's headphone jack.
+2. Open Chrome on the Android phone and visit `http://localhost:8000/face` (using `adb reverse` gives a secure context so Chrome unlocks the mic without HTTPS certs and keeps the phone charged).
+3. Tap **`AUDIO`** at the top-left of the phone face—Jarvis immediately streams the phone mic into local OpenWakeWord + Gemini Live and plays voice + chimes out of the phone's 3.5mm jack.
+4. *(Optional Camera)* Install **IP Webcam** on Android, start its server on port `8080`, and set `JARVIS_CAMERA_SNAPSHOT_URL=http://127.0.0.1:8080/shot.jpg` in `.env` to enable the `look_with_camera` Gemini Live tool.
+
 ## Phone face
 
 Open `http://<MSI-IP>:8000/face`, enter fullscreen, and optionally add it to the home screen. The current client does not request camera permission. Camera recognition and video streaming remain a future explicit opt-in capability.

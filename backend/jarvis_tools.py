@@ -280,9 +280,9 @@ class TimerManager:
             logger.exception("Timer completion handler failed for %s", timer_id)
 
 
-def get_gemini_tool_declarations() -> list[dict[str, Any]]:
+def get_gemini_tool_declarations(*, include_camera: bool = False) -> list[dict[str, Any]]:
     """Return provider-neutral JSON schema tool declarations for Gemini Live."""
-    return [
+    declarations = [
         {
             "name": "search_memory",
             "description": "Search the user's private Jarvis knowledge graph for saved facts or prior conversations.",
@@ -368,6 +368,16 @@ def get_gemini_tool_declarations() -> list[dict[str, Any]]:
             },
         },
     ]
+    if include_camera:
+        declarations.append({
+            "name": "look_with_camera",
+            "description": "Capture a single fresh photo from the companion Android camera so you can see what the user is showing or asking about.",
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {},
+            },
+        })
+    return declarations
 
 
 class JarvisToolDispatcher:
@@ -383,6 +393,7 @@ class JarvisToolDispatcher:
         get_system_status: Callable[[], dict[str, Any]],
         broadcast: Callable[[dict[str, Any]], Awaitable[None]],
         play_earcon: Callable[[str], Awaitable[None]] | None = None,
+        capture_camera: Callable[[], Awaitable[bytes | None]] | None = None,
     ):
         self._search_memory = search_memory
         self._save_memory = save_memory
@@ -391,6 +402,7 @@ class JarvisToolDispatcher:
         self._get_system_status = get_system_status
         self._broadcast = broadcast
         self._play_earcon = play_earcon
+        self._capture_camera = capture_camera
 
     async def execute(self, name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         payload = args if isinstance(args, dict) else {}
@@ -500,6 +512,23 @@ class JarvisToolDispatcher:
                 "lifetime": 15000,
             })
             return {"ok": True, **status}
+
+        if name == "look_with_camera":
+            if self._capture_camera is None:
+                return {"ok": False, "error": "camera_not_configured"}
+            jpeg_bytes = await self._capture_camera()
+            if not jpeg_bytes:
+                return {"ok": False, "error": "camera_unreachable"}
+            await self._broadcast({
+                "type": "card",
+                "kind": "vision",
+                "title": "CAMERA SNAPSHOT",
+                "subtitle": f"Captured ({len(jpeg_bytes) // 1024} KB)",
+                "lifetime": 8000,
+            })
+            if self._play_earcon is not None:
+                await self._play_earcon("confirm")
+            return {"ok": True, "_image_jpeg": jpeg_bytes, "bytes": len(jpeg_bytes)}
 
         return {"ok": False, "error": "unsupported_tool"}
 

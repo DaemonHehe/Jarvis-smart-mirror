@@ -315,11 +315,13 @@ class GeminiLiveProvider:
         sign_off: Callable[[str], bool] | None = None,
         buffer_pcm: bool = True,
         tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
+        include_camera_tool: bool = False,
     ):
         self.settings = settings
         self.emit = emit
         self.knowledge_search = knowledge_search
         self.tool_executor = tool_executor
+        self.include_camera_tool = include_camera_tool
         self.history = list(history)
         self.audio = audio
         self.client_factory = client_factory or self._default_client_factory
@@ -362,7 +364,7 @@ class GeminiLiveProvider:
                 )
             )
         declarations = (
-            get_gemini_tool_declarations()
+            get_gemini_tool_declarations(include_camera=self.include_camera_tool)
             if self.tool_executor is not None
             else [get_gemini_tool_declarations()[0]]
         )
@@ -661,6 +663,7 @@ class GeminiLiveProvider:
         from google.genai import types
 
         responses = []
+        pending_images: list[bytes] = []
         for call in calls:
             name = getattr(call, "name", None)
             if not name:
@@ -672,10 +675,17 @@ class GeminiLiveProvider:
                 except Exception:
                     logger.exception("Jarvis tool %s failed", name)
                     result = {"ok": False, "error": "tool_execution_failed"}
+                if isinstance(result, dict):
+                    clean_result = dict(result)
+                    image_bytes = clean_result.pop("_image_jpeg", None)
+                    if isinstance(image_bytes, (bytes, bytearray)) and image_bytes:
+                        pending_images.append(bytes(image_bytes))
+                else:
+                    clean_result = {"result": result}
                 responses.append(types.FunctionResponse(
                     id=getattr(call, "id", None),
                     name=str(name),
-                    response=result if isinstance(result, dict) else {"result": result},
+                    response=clean_result,
                 ))
             elif name == "search_memory":
                 query = str(args.get("query", ""))[:500]
@@ -688,3 +698,7 @@ class GeminiLiveProvider:
                 ))
         if responses:
             await session.send_tool_response(function_responses=responses)
+        for jpeg_bytes in pending_images:
+            await session.send_realtime_input(
+                media=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+            )

@@ -208,7 +208,8 @@ button { font: inherit; }
 #providerLabel { justify-self: end; color: var(--signal); }
 
 .fullscreen-button,
-.mute-button {
+.mute-button,
+.audio-button {
   position: absolute;
   top: max(22px, env(safe-area-inset-top));
   border: 0;
@@ -220,7 +221,10 @@ button { font: inherit; }
 }
 .fullscreen-button { left: max(72px, calc(env(safe-area-inset-left) + 48px)); }
 .mute-button { left: max(122px, calc(env(safe-area-inset-left) + 98px)); }
-.mute-button.is-muted { color: var(--signal); }
+.audio-button { left: max(172px, calc(env(safe-area-inset-left) + 148px)); }
+.mute-button.is-muted,
+.audio-button.is-error { color: var(--signal); }
+.audio-button.is-active { color: #a8d7ad; }
 
 /* Expressions alter eye geometry rather than swapping illustrations. */
 .robot-face[data-expression="curious"] .eye-left::before { height: 34%; transform: rotate(8deg); }
